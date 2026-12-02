@@ -1,8 +1,30 @@
 # QueueFlow
 
+[![CI](https://github.com/AnthonyChanng/queueflow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AnthonyChanng/queueflow/actions/workflows/ci.yml)
+
 QueueFlow is a Go project for learning how to build a fault-tolerant background job processing system with Redis Streams and PostgreSQL.
 
-The current implementation reaches **M02: PostgreSQL environment and schema**. It includes Go job policies, a pinned PostgreSQL container, numbered SQL migrations, and database integration tests. The API, job submission operation, Redis adapter, and workers are planned in later [milestones](docs/ROADMAP.md).
+## What works today
+
+**M00–M02 are complete.** The current implementation provides the foundation for storing jobs:
+
+| Area | Available now |
+| --- | --- |
+| Go policies | Job-status validation and attempt-limit defaults/bounds, with unit tests. |
+| PostgreSQL | A pinned Compose environment, persistent storage, and constrained job, attempt, and outbox tables. |
+| Migrations | A command that applies pending schema versions transactionally and serializes concurrent migration runners. |
+| Verification | Local and hosted Go checks plus real PostgreSQL tests for constraints, isolation, and rollback. |
+
+Job submission, HTTP endpoints, Redis delivery, and worker execution are still planned in later [milestones](docs/ROADMAP.md). Start with the [M02 walkthrough](docs/M02_WALKTHROUGH.md) to understand the current database implementation and its tradeoffs.
+
+## Get the code
+
+```sh
+git clone https://github.com/AnthonyChanng/queueflow.git
+cd queueflow
+```
+
+You can [run the Go checks](#run-the-checks) without a database, then [start PostgreSQL](#start-postgresql-and-apply-migrations) to apply the schema and [run integration tests](#run-postgresql-integration-tests).
 
 ## Run the checks
 
@@ -21,7 +43,7 @@ go build ./...
 
 The baseline checks do not require a running database. M02 adds `pgx/v5` for PostgreSQL connections and Goose for migration version tracking and transaction handling; their versions are pinned in `go.mod` and checksums are recorded in `go.sum`. The module path is `github.com/anthonychanng/queueflow`; the repository need not be published to build locally.
 
-[GitHub Actions](.github/workflows/ci.yml) runs the same formatting, vet, unit-test, race, and build checks on pushes and pull requests. A separate job runs PostgreSQL integration tests with the race detector. It reads the Go version from `go.mod`; actions are pinned to commit hashes, and PostgreSQL is pinned to the same image digest in CI and Compose. Hosted CI takes effect when the repository is pushed to GitHub with Actions enabled.
+[GitHub Actions](.github/workflows/ci.yml) runs the same formatting, vet, unit-test, race, and build checks on pushes and pull requests. A separate job runs PostgreSQL integration tests with the race detector. It reads the Go version from `go.mod`; actions are pinned to commit hashes, and PostgreSQL is pinned to the same image digest in CI and Compose. Both jobs passed on the [initial published commit](https://github.com/AnthonyChanng/queueflow/actions/runs/46801979565); the badge above links to current CI results.
 
 ## Start PostgreSQL and apply migrations
 

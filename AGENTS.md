@@ -15,7 +15,15 @@ Implement the milestone or slice the user requests. Complete that authorized sco
 3. Build one reviewable behavior through the necessary layers. Prefer direct code with explicit transaction boundaries over a generic framework.
 4. Test the behavior and its relevant failure boundary. Add real-service coverage when correctness depends on PostgreSQL or Redis semantics.
 5. Run the checks supported by the repository at that point. Report exactly what passed, what was not run, and any remaining limitation.
-6. Update the milestone status/evidence and explain how to exercise the change. Suggest the next small step without implementing it automatically.
+6. Update affected READMEs alongside the milestone status/evidence and explain how to exercise the change. Suggest the next small step without implementing it automatically.
+
+## Documentation as the project grows
+
+- Improve the root README and any affected existing component READMEs as part of each implementation milestone or behavior change. Documentation upkeep is part of finishing the change.
+- Keep the README useful to someone arriving from GitHub: explain what works today, prerequisites, setup, configuration, runnable examples, testing, and current limitations. Update commands and defaults when the implementation changes; do not present planned features as available.
+- Explain the purpose of each new capability and its main engineering tradeoff in plain language. Link to code and focused walkthroughs that help the owner study the implementation and discuss it in interviews.
+- Keep the root README concise. Put detailed explanations in `docs/` and milestone history/evidence in the roadmap; add a component README only when it has useful component-specific instructions.
+- Keep README status, the specification, and roadmap evidence consistent. Validate changed documentation links and relevant command examples. Documentation-only edits do not require rerunning an unrelated service stack.
 
 ## Go and module conventions
 
