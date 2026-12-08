@@ -17,6 +17,7 @@ func TestStatusValidate(t *testing.T) {
 		{name: "running", status: "running"},
 		{name: "succeeded", status: "succeeded"},
 		{name: "dead", status: "dead"},
+		{name: "cancelled", status: "cancelled"},
 		{name: "zero value", status: "", wantErr: jobs.ErrInvalidStatus},
 		{name: "unknown", status: "completed", wantErr: jobs.ErrInvalidStatus},
 		{name: "retry is queued", status: "retry", wantErr: jobs.ErrInvalidStatus},

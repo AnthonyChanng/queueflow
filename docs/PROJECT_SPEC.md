@@ -1,6 +1,6 @@
 # QueueFlow project specification
 
-Status: the Go policy package and M02's PostgreSQL environment, schema, migration command, and integration tests are implemented. Claiming, finalization, submission, workers, and the HTTP API are not implemented yet. This document describes the intended system, not guarantees already demonstrated. See [ROADMAP.md](ROADMAP.md) for delivery and verification gates and [AGENTS.md](../AGENTS.md) for development conventions.
+Status: M00–M02 and M07 are implemented. The Go policy package, the PostgreSQL schema and migrations, and the store's claim, complete, and fail operations pass unit and real-PostgreSQL integration tests. Submission (M08), the HTTP API (M09), and workers, heartbeats, and recovery (M10) are not implemented yet. This document describes the intended system, not guarantees already demonstrated. See [ROADMAP.md](ROADMAP.md) for delivery and verification gates and [AGENTS.md](../AGENTS.md) for development conventions.
 
 **Design change, 2026-12-08:** QueueFlow is now PostgreSQL-only. The earlier design delivered jobs through Redis Streams, with a transactional outbox and a dispatcher. Workers now claim jobs directly from PostgreSQL with `FOR UPDATE SKIP LOCKED`. One authoritative store removes the dual-write and transport-loss problems the outbox and reconciler existed to solve. The trade-off is that PostgreSQL carries all queue traffic, and that cost must be measured (M12). The lease, attempt, and conditional-finalization rules below are unchanged from the earlier design.
 
@@ -80,7 +80,8 @@ docs                                       specifications, results, operating no
 `Enqueue(ctx, queue, kind, payload, options)` and `EnqueueTx(ctx, tx, ...)` insert a `queued` job and return its ID. Options are priority, a run-at time for delayed jobs, `max_attempts`, and an idempotency key.
 
 - Omitted `max_attempts` defaults to 3. An explicit value must be from 1 to 10, counting the first attempt, so explicit zero is invalid (`jobs.ResolveMaxAttempts`).
-- Payloads and results are JSON of at most 64 KiB. Stored error summaries are at most 4 KiB. Large inputs and results belong in external storage referenced by an ID.
+- Payloads and results are JSON of at most 64 KiB. Stored error summaries are at most 4 KiB and error codes at most 128 bytes. Before storing error text, invalid UTF-8 becomes U+FFFD, NUL bytes are removed, and the text is cut at a character boundary, so a failure is never lost because its message could not be stored. Large inputs and results belong in external storage referenced by an ID.
+- A queue name is 1 to 128 bytes, compared byte for byte (`COLLATE "C"`). The default queue is `default`.
 - Priority is a `SMALLINT`; higher runs first. Ordering is best effort, by `priority DESC, next_run_at, id`. There is no strict FIFO guarantee under concurrency.
 
 **Idempotency (open; decided in M08).** The schema today has a deployment-wide unique key plus a versioned SHA-256 fingerprint of the normalized request. A repeat with equal content returns the existing job, and different content under the same key is a conflict. The improvement spec proposes a per-queue key that always returns the existing ID. That would drop the conflict check, so a client bug that reused a key for different work would go unnoticed. The recommendation is to keep the conflict check and scope the key per queue. Either way, a unique constraint, not a check-then-insert query, resolves concurrent submissions.
@@ -120,6 +121,8 @@ Constraints enforce values and row-local relationships: lease fields are present
 | `jobs` | `queued → running`, `queued → cancelled`, `running → succeeded`, `running → queued` (retry), `running → dead` | Rejected. `succeeded`, `dead`, and `cancelled` are final. |
 | `job_attempts` | `running → succeeded`, `failed`, `timed_out`, or `lease_expired` | Rejected. A finished attempt is final. |
 
+A new job must be `queued`, and a new attempt must be `running`. The triggers run after the row is written, so `NOT NULL` and CHECK errors are reported first. A violation raises SQLSTATE `23514` (check_violation), like a CHECK constraint, with the constraint name `jobs_status_transition` or `job_attempts_status_transition`.
+
 Multi-row invariants need transactions and integration tests:
 
 1. A claim moves the job to `running`, increments `attempts`, assigns a fresh lease token and expiry, and inserts exactly one `running` attempt row, all atomically.
@@ -148,7 +151,7 @@ stateDiagram-v2
 
 ### Claim
 
-One statement claims a batch for one queue and records the attempts:
+One statement claims a batch of at most 100 jobs for one queue and records the attempts:
 
 1. Select up to `limit` rows that are `queued`, in the queue, due (`next_run_at <= clock_timestamp()`), and below their attempt limit. Order by `priority DESC, next_run_at, id`, with `FOR UPDATE SKIP LOCKED`, so concurrent claimers skip each other's rows instead of waiting.
 2. Set them `running`, increment `attempts`, assign `lease_token = gen_random_uuid()` and `lease_expires_at = clock_timestamp() + lease`.
@@ -158,7 +161,7 @@ The worker runs a handler only after the claim commits. If the commit outcome is
 
 ### Complete and fail
 
-Both run in one short transaction that locks the job row and checks `status = 'running'`, the lease token, and `lease_expires_at > clock_timestamp()`. If any check fails, the caller gets `ErrLeaseLost`: another attempt now owns the job, or the reaper already closed this one. The job and its current attempt then update together, and the transaction checks affected rows.
+Both run in one short transaction. It first locks the job row with `SELECT ... FOR UPDATE`, if `status = 'running'` and the lease token matches. The job `UPDATE` that follows also requires `lease_expires_at > clock_timestamp()`. It runs while this transaction holds the lock, so expiry is measured after the lock is granted. That needs a separate statement: PostgreSQL evaluates a locking statement's `WHERE` clause before waiting for the lock, and evaluates it again only if the blocking transaction changed the row. If any check fails, the caller gets `ErrLeaseLost` and nothing changes: another attempt now owns the job, or the reaper already closed this one. The job and its current attempt update together, and the transaction checks affected rows.
 
 - **Complete:** the job becomes `succeeded` with its result. The attempt becomes `succeeded`.
 - **Fail, retryable, attempts remaining:** the job returns to `queued` with `next_run_at = clock_timestamp() + backoff`, the next scheduling generation, and `last_error`. The attempt becomes `failed`.

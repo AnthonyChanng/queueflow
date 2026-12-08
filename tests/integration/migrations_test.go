@@ -8,9 +8,12 @@ import (
 	"github.com/anthonychanng/queueflow/migrations"
 )
 
+// allMigrations is the number of numbered SQL files in migrations/.
+const allMigrations = 2
+
 func TestMigrationsApplyAndRerun(t *testing.T) {
 	pool := newDatabase(t, false)
-	if count, err := migrations.Up(t.Context(), pool); err != nil || count != 1 {
+	if count, err := migrations.Up(t.Context(), pool); err != nil || count != allMigrations {
 		t.Fatalf("first migration: count=%d error=%v", count, err)
 	}
 	tx := begin(t, pool)
@@ -26,7 +29,7 @@ func TestMigrationsApplyAndRerun(t *testing.T) {
 		t.Fatalf("existing jobs after rerun: count=%d error=%v", count, err)
 	}
 	if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM goose_db_version
-		WHERE version_id = 1 AND is_applied`).Scan(&count); err != nil || count != 1 {
+		WHERE version_id BETWEEN 1 AND $1 AND is_applied`, allMigrations).Scan(&count); err != nil || count != allMigrations {
 		t.Fatalf("applied version records: count=%d error=%v", count, err)
 	}
 }
@@ -55,7 +58,7 @@ func TestFailedMigrationRollsBackDDL(t *testing.T) {
 	if _, err := pool.Exec(t.Context(), "DROP TABLE outbox"); err != nil {
 		t.Fatal(err)
 	}
-	if count, err := migrations.Up(t.Context(), pool); err != nil || count != 1 {
+	if count, err := migrations.Up(t.Context(), pool); err != nil || count != allMigrations {
 		t.Fatalf("migration after removing failure: count=%d error=%v", count, err)
 	}
 }
@@ -78,7 +81,7 @@ func TestConcurrentMigrations(t *testing.T) {
 	close(start)
 	// Receive both results before reporting failures, so cleanup cannot race a runner.
 	first, second := <-results, <-results
-	if first.err != nil || second.err != nil || first.count+second.count != 1 {
+	if first.err != nil || second.err != nil || first.count+second.count != allMigrations {
 		t.Fatalf("concurrent migration results: %+v, %+v", first, second)
 	}
 }

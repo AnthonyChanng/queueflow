@@ -111,3 +111,13 @@ func requirePGError(t *testing.T, err error, code string) {
 		t.Fatalf("PostgreSQL error = %v, want SQLSTATE %s", err, code)
 	}
 }
+
+// requireConstraint also checks which rule failed. CHECK constraints and the
+// transition triggers both use SQLSTATE 23514.
+func requireConstraint(t *testing.T, err error, code, constraint string) {
+	t.Helper()
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != code || pgErr.ConstraintName != constraint {
+		t.Fatalf("PostgreSQL error = %v, want SQLSTATE %s from %s", err, code, constraint)
+	}
+}

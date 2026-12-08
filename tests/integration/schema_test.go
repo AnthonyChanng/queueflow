@@ -40,6 +40,12 @@ func TestJobConstraints(t *testing.T) {
 		{"large payload", "payload = to_json(repeat('x', 65535))", "23514"},
 		{"large error", "last_error = repeat('x', 4097)", "23514"},
 		{"large result", "status = 'succeeded', attempts = 1, finished_at = clock_timestamp(), result = to_json(repeat('x', 65535))", "23514"},
+		{"cancelled without finish", "status = 'cancelled'", "23514"},
+		{"empty queue", "queue = ''", "23514"},
+		{"long queue in bytes", "queue = repeat('é', 65)", "23514"},
+		{"missing queue", "queue = NULL", "23502"},
+		{"missing priority", "priority = NULL", "23502"},
+		{"priority out of range", "priority = 32768", "22003"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -52,19 +58,46 @@ func TestJobConstraints(t *testing.T) {
 	}
 }
 
+// Legal transitions as SET clauses. Fixtures reach each state through these,
+// because the transition trigger rejects shortcuts such as queued to succeeded.
+const (
+	setRunning   = `status = 'running', attempts = attempts + 1, lease_token = gen_random_uuid(), lease_expires_at = clock_timestamp() + interval '45 seconds'`
+	setSucceeded = `status = 'succeeded', lease_token = NULL, lease_expires_at = NULL, finished_at = clock_timestamp()`
+	setDead      = `status = 'dead', lease_token = NULL, lease_expires_at = NULL, finished_at = clock_timestamp()`
+	setRequeued  = `status = 'queued', lease_token = NULL, lease_expires_at = NULL`
+	setCancelled = `status = 'cancelled', finished_at = clock_timestamp()`
+)
+
+// setJob applies a fixed test fixture, never external input, to the jobID row.
+func setJob(t *testing.T, tx pgx.Tx, set string) error {
+	t.Helper()
+	_, err := tx.Exec(t.Context(), "UPDATE jobs SET "+set+" WHERE id = $1", jobID)
+	return err
+}
+
 func TestValidJobStates(t *testing.T) {
 	pool := newDatabase(t, true)
-	for _, status := range []string{"queued", "running", "succeeded", "dead"} {
-		t.Run(status, func(t *testing.T) {
+	tests := []struct {
+		name string
+		path []string
+	}{
+		{"queued", nil},
+		{"running", []string{setRunning}},
+		{"succeeded", []string{setRunning, setSucceeded}},
+		{"dead", []string{setRunning, setDead}},
+		{"queued for retry", []string{setRunning, setRequeued}},
+		{"retried then succeeded", []string{setRunning, setRequeued, setRunning, setSucceeded}},
+		{"cancelled before running", []string{setCancelled}},
+		{"cancelled while waiting to retry", []string{setRunning, setRequeued, setCancelled}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			tx := begin(t, pool)
 			insertJob(t, tx, jobID)
-			_, err := tx.Exec(t.Context(), `UPDATE jobs SET status = $1, attempts = 1,
-				lease_token = CASE WHEN $1 = 'running' THEN $2::uuid END,
-				lease_expires_at = CASE WHEN $1 = 'running' THEN clock_timestamp() + interval '45 seconds' END,
-				finished_at = CASE WHEN $1 IN ('succeeded', 'dead') THEN clock_timestamp() END
-				WHERE id = $3`, status, leaseToken, jobID)
-			if err != nil {
-				t.Fatal(err)
+			for _, set := range tt.path {
+				if err := setJob(t, tx, set); err != nil {
+					t.Fatalf("SET %s: %v", set, err)
+				}
 			}
 		})
 	}
@@ -74,14 +107,15 @@ func TestJobDefaultsAndAcceptedBounds(t *testing.T) {
 	pool := newDatabase(t, true)
 	tx := begin(t, pool)
 	insertJob(t, tx, jobID)
-	var status string
-	var attempts, limit, generation int
-	if err := tx.QueryRow(t.Context(), `SELECT status, attempts, max_attempts, scheduling_generation
-		FROM jobs WHERE id = $1`, jobID).Scan(&status, &attempts, &limit, &generation); err != nil {
+	var status, queue string
+	var attempts, limit, generation, priority int
+	if err := tx.QueryRow(t.Context(), `SELECT status, attempts, max_attempts, scheduling_generation, queue, priority
+		FROM jobs WHERE id = $1`, jobID).Scan(&status, &attempts, &limit, &generation, &queue, &priority); err != nil {
 		t.Fatal(err)
 	}
-	if status != "queued" || attempts != 0 || limit != 3 || generation != 1 {
-		t.Fatalf("unexpected defaults: status=%s attempts=%d limit=%d generation=%d", status, attempts, limit, generation)
+	if status != "queued" || attempts != 0 || limit != 3 || generation != 1 || queue != "default" || priority != 0 {
+		t.Fatalf("unexpected defaults: status=%s attempts=%d limit=%d generation=%d queue=%s priority=%d",
+			status, attempts, limit, generation, queue, priority)
 	}
 	for _, limit := range []int{1, 10} {
 		if _, err := tx.Exec(t.Context(), "UPDATE jobs SET max_attempts = $1, attempts = $1 WHERE id = $2", limit, jobID); err != nil {
@@ -89,10 +123,17 @@ func TestJobDefaultsAndAcceptedBounds(t *testing.T) {
 		}
 	}
 	// Check exact byte limits and JSON numeric preservation, as well as rejection.
+	// The job already has attempts = max_attempts = 10, so it moves to running
+	// without counting another attempt, then to succeeded.
+	if err := setJob(t, tx, `status = 'running', lease_token = gen_random_uuid(),
+		lease_expires_at = clock_timestamp() + interval '45 seconds'`); err != nil {
+		t.Fatal(err)
+	}
 	payload := `{"whole":9007199254740993,"decimal":1.0}`
 	if _, err := tx.Exec(t.Context(), `UPDATE jobs SET payload = $1,
-		idempotency_key = repeat('é', 64), last_error = repeat('x', 4096),
-		status = 'succeeded', finished_at = clock_timestamp(), result = to_json(repeat('x', 65534))
+		idempotency_key = repeat('é', 64), last_error = repeat('x', 4096), queue = repeat('é', 64),
+		status = 'succeeded', lease_token = NULL, lease_expires_at = NULL,
+		finished_at = clock_timestamp(), result = to_json(repeat('x', 65534))
 		WHERE id = $2`, payload, jobID); err != nil {
 		t.Fatal(err)
 	}
@@ -153,9 +194,6 @@ func TestUniquenessAndForeignKeys(t *testing.T) {
 	pool := newDatabase(t, true)
 	tests := []struct{ name, setup, query, code string }{
 		{"duplicate attempt", "", `INSERT INTO job_attempts SELECT * FROM job_attempts`, "23505"},
-		{"duplicate generation", "", `INSERT INTO outbox (job_id, scheduling_generation) SELECT job_id, scheduling_generation FROM outbox`, "23505"},
-		{"outbox missing parent", "", "UPDATE outbox SET job_id = '" + leaseToken + "'", "23503"},
-		{"zero outbox generation", "", "UPDATE outbox SET scheduling_generation = 0", "23514"},
 		{"duplicate idempotency key", "UPDATE jobs SET idempotency_key = id::text", "UPDATE jobs SET idempotency_key = 'same-key'", "23505"},
 		{"retained history blocks deletion", "", "DELETE FROM jobs", "23503"},
 	}
@@ -165,9 +203,6 @@ func TestUniquenessAndForeignKeys(t *testing.T) {
 			insertJob(t, tx, jobID)
 			insertJob(t, tx, otherJobID)
 			insertAttempt(t, tx)
-			if _, err := tx.Exec(t.Context(), "INSERT INTO outbox (job_id, scheduling_generation) VALUES ($1, 1)", jobID); err != nil {
-				t.Fatal(err)
-			}
 			if tt.setup != "" {
 				if _, err := tx.Exec(t.Context(), tt.setup); err != nil {
 					t.Fatal(err)
@@ -200,11 +235,9 @@ func TestTransactionRollbackLeavesNoPartialRows(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			tx := begin(t, pool)
 			insertJob(t, tx, jobID)
-			if _, err := tx.Exec(t.Context(), "INSERT INTO outbox (job_id, scheduling_generation) VALUES ($1, 1)", jobID); err != nil {
-				t.Fatal(err)
-			}
+			insertAttempt(t, tx)
 			if causeFailure {
-				_, err := tx.Exec(t.Context(), "INSERT INTO outbox (job_id, scheduling_generation) VALUES ($1, 1)", jobID)
+				_, err := tx.Exec(t.Context(), "INSERT INTO job_attempts SELECT * FROM job_attempts")
 				requirePGError(t, err, "23505")
 				if err := tx.Commit(t.Context()); !errors.Is(err, pgx.ErrTxCommitRollback) {
 					t.Fatalf("commit of aborted transaction: %v", err)
@@ -212,13 +245,13 @@ func TestTransactionRollbackLeavesNoPartialRows(t *testing.T) {
 			} else if err := tx.Rollback(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			var jobs, outbox int
+			var jobs, attempts int
 			if err := pool.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM jobs),
-				(SELECT count(*) FROM outbox)`).Scan(&jobs, &outbox); err != nil {
+				(SELECT count(*) FROM job_attempts)`).Scan(&jobs, &attempts); err != nil {
 				t.Fatal(err)
 			}
-			if jobs != 0 || outbox != 0 {
-				t.Fatalf("partial transaction persisted: jobs=%d outbox=%d", jobs, outbox)
+			if jobs != 0 || attempts != 0 {
+				t.Fatalf("partial transaction persisted: jobs=%d attempts=%d", jobs, attempts)
 			}
 		})
 	}
