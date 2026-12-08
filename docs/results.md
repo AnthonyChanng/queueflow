@@ -475,3 +475,231 @@ answer to "did my job get accepted?" when a response can be lost.
      restarting the API, and a restart storm adds load just as the database recovers.
    - Readiness answers "should this instance get traffic?" That one checks PostgreSQL and the
      schema version.
+
+---
+
+## M10: Workers, leases, heartbeats, and crash recovery (2026-12-08)
+
+### Result
+
+- `cmd/worker` claims due jobs from one queue and runs the catalog's handlers, several at a time.
+  Jobs submitted through the API now run to `succeeded` or `dead`.
+- Heartbeats keep a long job's lease alive. A worker that cannot renew its lease stops the
+  handler before the lease can have expired.
+- Every worker recovers expired leases. A worker killed with `kill -9` mid-job had its job
+  finished by another worker 1.051 s after the kill, with a 1 s lease.
+- On SIGTERM a worker stops claiming and lets running jobs finish. After the drain timeout it
+  cancels the rest and puts their jobs back in the queue, due at once.
+- A panicking handler fails its attempt instead of crashing the worker.
+- A new job wakes idle workers through `LISTEN/NOTIFY`. Polling still covers anything a
+  notification misses.
+
+### Setup
+
+Same machine, PostgreSQL 18.7 in Compose, Go 1.27.4, and Docker Engine 29.8.0 as M07. Code at
+commit `5827431`, run 2026-12-08 05:50 UTC on a clean tree.
+
+### Evidence
+
+- Every M07 command passed at `5827431`, with the integration suite run both with and without
+  `-race`.
+- `go test -v ./...` reports 145 passing unit tests and subtests. The new ones cover the handlers
+  of the built-in kinds, `jobs.Permanent`, and the worker's config rules.
+- The integration suite has 53 top-level tests, 18 of them new:
+  - 5 in [`lease_test.go`](../tests/integration/lease_test.go), for the store operations;
+  - 10 in [`worker_test.go`](../tests/integration/worker_test.go), which run the real worker loop
+    in the test process;
+  - 3 in [`process_test.go`](../tests/integration/process_test.go), which build and run the
+    `cmd/worker` binary.
+- **Crash recovery with a real process.** `TestKilledWorkerProcessJobIsRecovered` started the
+  binary with a 1 s lease and waited for it to start a 60-second job.
+  - It sent SIGKILL, then checked that the job was still `running` under the dead worker's lease.
+  - A second worker, polling for expired leases every 50 ms, finished the job 1.051 s after the
+    kill.
+  - The first attempt ended as `lease_expired` and the second as `succeeded`.
+  - This is one run of a test, not a benchmark. M12 measures recovery time under load.
+- **Notification wake-up.** In `TestWorkerWakesOnNotification` the worker polls only once a
+  minute, so only a notification can start a job quickly. A job went from enqueue to `succeeded`
+  in 13.6 ms (one run).
+- **Stability.** Before the commit, the worker and process tests passed 3 consecutive `-race` runs.
+  The commit was then amended to change one comment and drop a fixed sleep from the notification
+  test. That test then passed 5 consecutive `-race` runs.
+- **The tests catch real bugs.** Each bug below was injected alone into the committed code, and
+  the named test was run against it. All 8 tests failed, and every file was restored.
+
+  | Injected bug | Failing test |
+  | --- | --- |
+  | Heartbeats disabled | `TestWorkerHeartbeatKeepsALongJob` |
+  | Heartbeat extends an expired lease | `TestHeartbeatExtendsOnlyACurrentLease` |
+  | Recovery without `SKIP LOCKED` | `TestRecoverExpiredHonorsBatchAndSkipsLockedJobs` (lock timeout) |
+  | Recovery never marks a job `dead` | `TestRecoverExpiredRequeuesThenKills` (the `jobs_finished_check` constraint also rejected it) |
+  | Notifications received but ignored | `TestWorkerWakesOnNotification` |
+  | Shutdown cancels handlers without draining | `TestWorkerDrainsRunningJobsAndClaimsNoMore` |
+  | No local lease deadline | `TestWorkerStopsAHandlerWhenHeartbeatsCannotGetThrough` |
+  | Shutdown records a normal failure instead of releasing | `TestWorkerReleasesJobsAfterTheDrainTimeout` |
+
+- **End-to-end smoke test of both binaries.** It ran in a scratch schema that was then dropped.
+  - `cmd/api` and `cmd/worker` ran with their defaults: notifications on and a 1 s poll.
+  - A `numbers.aggregate` job submitted with `curl` reached `succeeded` with the right result. Its
+    row's `created_at` and `finished_at` are 14.8 ms apart (one sample).
+  - A `demo.flaky` job failed twice, waited out its backoff, and succeeded on attempt 3.
+  - SIGTERM gave exit status 0 for both processes.
+
+### What changed and why
+
+**Problem.** M07 to M09 can accept, claim, and finalize jobs, but nothing runs them. A worker has
+to answer the questions a single SQL statement cannot:
+- What if the handler outlives its lease?
+- What if the process dies mid-job, or is asked to stop?
+- What if a handler panics?
+- How does an idle worker learn about new work without polling the database hard?
+
+**What was added.**
+- [`internal/jobs/handler.go`](../internal/jobs/handler.go): the handler contract. A handler
+  gets a context and the job, and returns a JSON result or an error. `jobs.Permanent` marks an
+  error not worth retrying.
+- Handlers for the three catalog kinds, in [`kinds.go`](../internal/catalog/kinds.go).
+- [`internal/store/lease.go`](../internal/store/lease.go):
+  - `Heartbeat`, `Release`, and `RecoverExpired`;
+  - a `Listener` for notifications.
+- `store.WithNotify` and `store.OpenSized`.
+- [`internal/worker`](../internal/worker): the claim loop, handler execution, heartbeats, lease
+  recovery, the listener, and shutdown.
+- [`cmd/worker`](../cmd/worker/main.go), configured from environment variables.
+
+**Decisions and alternatives.**
+
+- **Heartbeats lock the row before checking expiry, as finalization does.** A heartbeat runs every
+  lease/3, so two can fail before the lease is in danger. It extends the lease only if the token
+  matches and the lease has not expired. A single `UPDATE ... WHERE lease_expires_at > now` would
+  evaluate expiry before waiting for a row lock, so it could revive a lease that expired during
+  the wait (the same reasoning as M07's finalization). The rule is simple to state: an expired
+  lease is never extended. Once expired, it belongs to recovery.
+
+- **A local deadline, not only the database's answer.** If heartbeats cannot get through (the
+  database is unreachable, or the row is locked), the worker cannot learn whether it still owns
+  the job. It keeps a deadline of one lease after it *sent* the last successful heartbeat, or the
+  claim. The database set the expiry when the statement ran, which was later, so the local
+  deadline never ends after the real one. When it passes, the handler's context is cancelled.
+  This assumes the two clocks run at about the same rate. It does not need them to agree on the
+  time.
+
+- **What a worker does after losing its lease.** The handler's context is cancelled. If the
+  handler then fails, the worker records nothing, because the attempt is no longer its own.
+  Recovery records it as `lease_expired`. If the handler succeeded anyway, the worker still calls
+  `Complete`. The store accepts the result only if the lease really still holds. This matters for
+  the local deadline, which is deliberately early.
+
+- **Every worker recovers expired leases. There is no elected reaper.** The plan had one reaper
+  at a time under `pg_try_advisory_lock`. `FOR UPDATE SKIP LOCKED` in the recovery statement
+  already makes concurrent recoverers safe. Each takes different rows, and none waits for a job
+  being heartbeated or finalized. Leader election would add a failure mode, a dead leader, and
+  save only empty index scans.
+  - The cost: every 5 s by default, each worker runs one query on the partial index of running
+    leases.
+  - A separate reaper process was rejected for the same reason: one more thing to deploy and keep
+    alive.
+  - Letting `Claim` take expired `running` rows directly was rejected in M07. The stale attempt
+    would never be closed.
+
+- **Recovery requeues at once, with no backoff.** A lease expiry usually means a crash, and a
+  crash is detected only once the lease expires. A job that crashes its worker every time is
+  therefore retried at most once per lease duration. `max_attempts` ends it, as `dead`, after its
+  last lease expires.
+
+- **Shutdown drains, then cancels and releases.**
+  - Stopping the claim loop comes first, so no job is claimed after shutdown begins. A claim
+    already sent is not interrupted. If it were cut off after PostgreSQL ran it, its jobs would be
+    stuck until their leases expired.
+  - Running handlers get the drain timeout (default 10 s) to finish normally.
+  - Handlers still running are then cancelled, and their jobs are released: queued and due at
+    once, with the attempt recorded as `worker_shutdown`.
+  - A released attempt still counts toward `max_attempts`. Attempt rows are keyed by attempt
+    number, so an uncounted attempt would have to reuse a number. And a job that is always
+    running at shutdown could then retry forever.
+  - A handler that ignores cancellation is reported in `Run`'s error. Its heartbeat stops, so its
+    lease expires and another worker recovers the job.
+
+- **Panics are retryable failures.** Go's default is to crash the process, which would end every
+  other handler on that worker and wait a lease for recovery. A recovered panic is recorded with
+  code `panic`, and the stack goes to the log, not the database. It counts as retryable because a
+  panic can come from a transient state, and `max_attempts` bounds the cost if it does not.
+
+- **An unknown kind is a permanent failure.** The API accepts only cataloged kinds, so an unknown
+  kind means the API runs a newer catalog than the worker. Retrying on the same old worker cannot
+  help. The operational rule is to deploy workers before the API that accepts a new kind.
+
+- **`NOTIFY` in the insert's own statement.** With `store.WithNotify`, the insert runs as
+  `WITH inserted AS (INSERT ...) SELECT id, pg_notify(...) FROM inserted`.
+  - PostgreSQL delivers a notification only when its transaction commits. A rolled-back
+    `EnqueueTx` or an idempotent replay therefore notifies nobody, and the test checks both.
+  - A separate `NOTIFY` after the insert would cost a second round trip.
+  - A trigger would notify on every insert, whatever the caller wanted.
+  - Each worker runs `LISTEN` before its first claim. A job committed after that claim's snapshot
+    therefore always reaches it.
+  - Polling stays. A notification is lost while the listening connection reconnects, and retries
+    that become due are not notified at all.
+  - The switch exists so M12 can compare notify on and off. PostgreSQL serializes notifying
+    transactions at commit, which may limit enqueue throughput.
+
+- **Concurrency is bounded by slots, and claims match free slots.** The claim loop holds one token
+  per running handler and claims only as many jobs as it has free slots, up to the batch size. It
+  never holds a job it cannot start. A job waiting in a worker's memory would use up its lease
+  without running. When a claim comes back full, the loop claims again as soon as a slot frees.
+  When it comes back short, the queue has nothing more due, and the loop waits for a notification
+  or the poll.
+
+**Failure modes handled**
+
+| Situation | What happens | Shown by |
+| --- | --- | --- |
+| A worker process is killed mid-job | Its lease expires. Another worker's recovery closes the attempt as `lease_expired` and the job runs again | `TestKilledWorkerProcessJobIsRecovered` |
+| A handler runs longer than its lease | Heartbeats keep it. A 2 s job with a 400 ms lease, and recovery every 50 ms, needed 1 attempt | `TestWorkerHeartbeatKeepsALongJob` |
+| A worker stalls past its lease | Its next heartbeat gets `ErrLeaseLost` and cancels the handler. The job's next attempt succeeds | `TestWorkerCancelsAHandlerThatLostItsLease` |
+| Heartbeats cannot reach the database | The local deadline cancels the handler at most one lease after its last successful heartbeat | `TestWorkerStopsAHandlerWhenHeartbeatsCannotGetThrough` |
+| A lease expires on the last attempt | The job becomes `dead` | `TestRecoverExpiredRequeuesThenKills` |
+| A stale worker finishes after recovery | `ErrLeaseLost`, nothing changes | the same test, and `TestWorkerReportsAHandlerThatIgnoresCancellation` |
+| Recovery meets a job being heartbeated or finalized | It skips the job, and a later pass takes it if the lease is still expired | `TestRecoverExpiredHonorsBatchAndSkipsLockedJobs` |
+| SIGTERM with jobs running | They finish, and nothing new is claimed | `TestWorkerDrainsRunningJobsAndClaimsNoMore`, `TestWorkerProcessDrainsOnSIGTERM` |
+| Jobs outlast the drain timeout | They are cancelled and released, due at once | `TestWorkerReleasesJobsAfterTheDrainTimeout` |
+| A handler ignores cancellation | `Run` reports it, and the job's lease runs out for recovery | `TestWorkerReportsAHandlerThatIgnoresCancellation` |
+| A handler panics, returns invalid JSON, or has an unknown kind | Retryable `panic`; permanent `invalid_result`; permanent `unsupported_kind` | `TestWorkerRecordsPanicsUnknownKindsAndInvalidResults` |
+| Several workers on one queue | 300 jobs over 3 workers ran once each, with 300 attempt rows | `TestWorkersShareAQueueWithoutDuplicates` |
+| The schema is older than the worker | The worker refuses to start | `TestWorkerProcessRequiresCurrentSchema` |
+
+**Limits.**
+- Retries, recoveries, and releases send no notification. Idle workers find them at their next
+  poll, 1 s by default.
+- Notification channels are per database, not per schema, so separate schemas in one database
+  wake each other's workers. That costs an empty claim, never a wrong one.
+- Recovery takes up to one lease plus one recovery interval: 35 s with the defaults.
+- Go cannot stop a goroutine. A handler that ignores cancellation keeps running until the process
+  exits, even after its job has moved on.
+- One worker process serves one queue.
+- When every slot is busy, each freed slot triggers its own claim of one job. Whether batching
+  across slots would help is a question for M12's measurements.
+- Logs are the only telemetry so far. Metrics are M11.
+
+**Interview questions you should be able to answer**
+
+1. *A worker pauses for longer than its lease, then wakes and tries to record success. What
+   happens, and what can still go wrong?*
+   - Recovery has already closed the attempt and requeued the job, so `Complete` finds a different
+     token or state under the row lock. It gets `ErrLeaseLost`, and nothing changes.
+   - Its local deadline would normally have cancelled the handler first.
+   - Neither can undo side effects the handler already caused, so the job may run twice. That is
+     the at-least-once contract, and handlers deduplicate external effects with the job ID.
+2. *Why does every worker run lease recovery instead of one elected reaper?*
+   - `SKIP LOCKED` lets several recoverers work at once without waiting for or repeating each
+     other. Each locks different expired rows and skips rows another transaction holds.
+   - Electing a leader adds a failure mode, the leader dying, and saves only cheap indexed queries
+     on a partial index.
+   - The cost to watch is N workers × one query per interval, which M12 can measure.
+3. *Why is the notification sent in the same statement as the insert, and why do workers still
+   poll?*
+   - `pg_notify` is transactional: PostgreSQL delivers it only after the insert commits. Workers
+     never wake for a job they cannot see, and a rolled-back or replayed submission sends nothing.
+   - Workers `LISTEN` before their first claim, so a commit after that claim is never missed while
+     the connection is up.
+   - Notifications are still only a hint. They are lost while a connection reconnects, and retries
+     that become due are never notified. Polling is the guarantee.

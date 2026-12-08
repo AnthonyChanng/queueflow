@@ -2,14 +2,15 @@
 
 This roadmap implements [PROJECT_SPEC.md](PROJECT_SPEC.md) in small, independently verifiable steps. Follow [AGENTS.md](../AGENTS.md) for conventions. Complete only the scope requested for a session.
 
-Status: **M00–M02 and M07–M09 complete; M10 is next.** The repository contains:
+Status: **M00–M02 and M07–M10 complete; M11 is next.** The repository contains:
 - the Go policy package;
 - the PostgreSQL Compose environment, schema, and migration command;
-- the store's enqueue (with per-queue idempotency), claim, complete, and fail operations, with transition triggers;
+- the store's enqueue (with per-queue idempotency), claim, complete, fail, heartbeat, release, and recovery operations, with transition triggers;
 - the HTTP API (`cmd/api`) and the shared job catalog;
+- the worker (`cmd/worker`), with heartbeats, lease recovery, graceful shutdown, and `LISTEN/NOTIFY` wake-ups;
 - unit and integration tests, and CI workflows.
 
-Workers and lease recovery are not implemented yet. A milestone is complete only after its exit checks pass; record the evidence when updating this file.
+Metrics, the admin CLI, and benchmarks are not implemented yet. A milestone is complete only after its exit checks pass; record the evidence when updating this file.
 
 **Plan change, 2026-12-08.** QueueFlow became PostgreSQL-only: workers claim directly from PostgreSQL, with no Redis Streams, outbox, or dispatcher. The milestones now follow [QueueFlow_improvements.md](../QueueFlow_improvements.md) and keep its numbers. M03–M06 (outbox submission, HTTP API over Redis, Streams adapter, dispatcher) are retired. The HTTP API returns as M09. Every milestone ends with `go test -race ./...`, passing integration tests against real PostgreSQL, a commit, and an entry in [results.md](results.md) explaining what changed and why.
 
@@ -116,11 +117,23 @@ Add `cmd/api` with `net/http` handlers for submission, job lookup, and attempt l
 
 **Depends on:** M07, M08.
 
-A `worker` package with `Pool{Queue, Concurrency, BatchSize, LeaseDuration, PollInterval, Handler}`. It claims in batches, runs handlers in goroutines bounded by `Concurrency`, and cancels a handler's context on lease loss or shutdown. Heartbeats extend the lease every lease/3, conditional on the token. A reaper, one at a time under `pg_try_advisory_lock`, closes expired attempts as `lease_expired` and retries or kills the job. Graceful shutdown drains and returns unfinished jobs to `queued`. Recovered panics count as retryable failures. Use `LISTEN/NOTIFY` on enqueue to wake idle workers, with polling as the fallback, switchable so M12 can compare the two. Add `cmd/worker`.
+A `worker` package configured by `Config{Queue, Concurrency, BatchSize, Lease, PollInterval, ReapInterval, DrainTimeout, Notify}`, running the handlers of the shared catalog. It claims in batches, runs handlers in goroutines bounded by `Concurrency`, and cancels a handler's context on lease loss or shutdown. Heartbeats extend the lease every lease/3, conditional on the token. Lease recovery closes expired attempts as `lease_expired` and retries or kills the job. Graceful shutdown drains and returns unfinished jobs to `queued`. Recovered panics count as retryable failures. Use `LISTEN/NOTIFY` on enqueue to wake idle workers, with polling as the fallback, switchable so M12 can compare the two. Add `cmd/worker`.
 
-**Exit check:** a job whose lease is not renewed is recovered by the reaper. A heartbeat keeps a long job alive past its initial lease. Shutdown drains in-flight jobs and returns unclaimed ones. A panicking handler leads to a retry. A stale worker cannot overwrite a newer attempt. A lease that expires on the final attempt ends in `dead`. Killing a worker process after a claim recovers the job.
+**Design change, 2026-12-08.** The plan had one reaper at a time under `pg_try_advisory_lock`. Instead, every worker runs recovery, and `FOR UPDATE SKIP LOCKED` keeps concurrent recoverers from waiting for or repeating each other. [results.md](results.md#m10-workers-leases-heartbeats-and-crash-recovery-2026-12-08) explains why.
+
+**Exit check:** a job whose lease is not renewed is recovered. A heartbeat keeps a long job alive past its initial lease. Shutdown drains in-flight jobs and returns unclaimed ones. A panicking handler leads to a retry. A stale worker cannot overwrite a newer attempt. A lease that expires on the final attempt ends in `dead`. Killing a worker process after a claim recovers the job.
 
 **Learn:** leases, heartbeats, failure detection, goroutine ownership, and graceful shutdown.
+
+**Evidence (2026-12-08, commit `5827431`):** every check passed, with the integration suite run both with and without `-race`. Each exit check has an integration test against real PostgreSQL:
+- recovery of an unrenewed lease, and `dead` when the last attempt's lease expires;
+- a 2 s job kept alive by heartbeats under a 400 ms lease;
+- drain on shutdown with no new claims, and release after the drain timeout;
+- a panicking handler retried to success;
+- a stale worker refused with `ErrLeaseLost` after recovery;
+- a `cmd/worker` process killed with SIGKILL mid-job, whose job another worker finished 1.051 s after the kill with a 1 s lease.
+
+Eight bugs were injected one at a time, and each made its test fail. [results.md](results.md#m10-workers-leases-heartbeats-and-crash-recovery-2026-12-08) has the details.
 
 ## M11 — Observability and CLI
 

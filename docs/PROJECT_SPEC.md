@@ -1,6 +1,6 @@
 # QueueFlow project specification
 
-Status: M00–M02 and M07–M09 are implemented. The Go policy package, the PostgreSQL schema and migrations, the store's enqueue, claim, complete, and fail operations, and the HTTP API pass unit and real-PostgreSQL integration tests. Workers, heartbeats, and recovery (M10) are not implemented yet. This document describes the intended system, not guarantees already demonstrated. See [ROADMAP.md](ROADMAP.md) for delivery and verification gates and [AGENTS.md](../AGENTS.md) for development conventions.
+Status: M00–M02 and M07–M10 are implemented. The Go policy package, the PostgreSQL schema and migrations, the store's enqueue, claim, complete, fail, heartbeat, release, and recovery operations, the HTTP API, and the worker pass unit and real-PostgreSQL integration tests, including a test that kills a worker process. Metrics, the admin CLI (M11), and benchmarks (M12) are not implemented yet. This document describes the intended system, not guarantees already demonstrated. See [ROADMAP.md](ROADMAP.md) for delivery and verification gates and [AGENTS.md](../AGENTS.md) for development conventions.
 
 **Design change, 2026-12-08:** QueueFlow is now PostgreSQL-only. The earlier design delivered jobs through Redis Streams, with a transactional outbox and a dispatcher. Workers now claim jobs directly from PostgreSQL with `FOR UPDATE SKIP LOCKED`. One authoritative store removes the dual-write and transport-loss problems the outbox and reconciler existed to solve. The trade-off is that PostgreSQL carries all queue traffic, and that cost must be measured (M12). The lease, attempt, and conditional-finalization rules below are unchanged from the earlier design.
 
@@ -32,7 +32,7 @@ Exclusions for the initial release: arbitrary uploaded code, multi-tenancy, publ
 | --- | --- |
 | Transport | PostgreSQL only. Workers claim with `FOR UPDATE SKIP LOCKED`, which PostgreSQL documents for queue-like tables with competing consumers. There is no second system whose state can disagree with the database. See [PostgreSQL locking clauses](https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE). |
 | Who owns a running job | The claim's `lease_token`, a fresh UUID per attempt, not the worker ID. A worker that loses a lease and later claims the same job again holds a different token, so it cannot finalize the earlier attempt by mistake. The worker ID is recorded on the attempt row for diagnosis. |
-| Expired leases | Claims take only `queued` jobs. A separate recovery transaction (the reaper, M10) closes an expired attempt as `lease_expired`, then retries or kills the job. Claiming never steals a `running` row. |
+| Expired leases | Claims take only `queued` jobs. A separate recovery statement, which every worker runs (M10), closes an expired attempt as `lease_expired`, then retries or kills the job. Claiming never steals a `running` row. `SKIP LOCKED` lets recoverers run at once, so no leader election is needed. |
 | State transitions | A trigger enforces the allowed job and attempt transitions. CHECK constraints validate one row's values but cannot compare old and new values. |
 | Retry timing | Persisted on the job as `next_run_at`, computed with jittered exponential backoff. No sleeping worker owns a retry, and the chosen time survives restarts. |
 | Waking idle workers | Polling, with `LISTEN/NOTIFY` on enqueue as an optional fast path (M10). Notifications are hints; correctness never depends on receiving one. |
@@ -66,7 +66,7 @@ Use the standard library (`net/http`, `context`, `encoding/json`, `log/slog`) an
 cmd/{migrate,worker,api,queueflow,bench}   configuration, wiring, process lifecycle
 internal/jobs                              domain types, validation, retry policy
 internal/store                             PostgreSQL queries and transaction boundaries
-internal/worker                            pool, heartbeats, reaper, shutdown
+internal/worker                            claim loop, heartbeats, lease recovery, shutdown
 internal/api                               HTTP transport (M09)
 migrations                                 ordered SQL schema changes
 tests/integration                          real PostgreSQL and process-failure tests
@@ -166,7 +166,7 @@ Multi-row invariants need transactions and integration tests:
 5. Terminal jobs never become runnable again in this release.
 6. Committed attempts never exceed `max_attempts`.
 
-Indexes: `(queue, priority DESC, next_run_at, id) WHERE status = 'queued'` for claims, and `(lease_expires_at, id) WHERE status = 'running'` for the reaper. Payload and result use `json`, not `jsonb`, to keep the submitted numeric spelling and apply byte limits without reformatting. Foreign keys do not cascade deletes.
+Indexes: `(queue, priority DESC, next_run_at, id) WHERE status = 'queued'` for claims, and `(lease_expires_at, id) WHERE status = 'running'` for lease recovery. Payload and result use `json`, not `jsonb`, to keep the submitted numeric spelling and apply byte limits without reformatting. Foreign keys do not cascade deletes.
 
 ## 6. Lifecycle and transaction protocol
 
@@ -191,11 +191,11 @@ One statement claims a batch of at most 100 jobs for one queue and records the a
 2. Set them `running`, increment `attempts`, assign `lease_token = gen_random_uuid()` and `lease_expires_at = clock_timestamp() + lease`.
 3. Insert one `running` attempt row per job with the attempt number, generation, token, and worker ID.
 
-The worker runs a handler only after the claim commits. If the commit outcome is unknown, it must not run the job; the lease expires and the reaper recovers the attempt.
+The worker runs a handler only after the claim commits. If the commit outcome is unknown, it must not run the job; the lease expires and lease recovery closes the attempt.
 
 ### Complete and fail
 
-Both run in one short transaction. It first locks the job row with `SELECT ... FOR UPDATE`, if `status = 'running'` and the lease token matches. The job `UPDATE` that follows also requires `lease_expires_at > clock_timestamp()`. It runs while this transaction holds the lock, so expiry is measured after the lock is granted. That needs a separate statement: PostgreSQL evaluates a locking statement's `WHERE` clause before waiting for the lock, and evaluates it again only if the blocking transaction changed the row. If any check fails, the caller gets `ErrLeaseLost` and nothing changes: another attempt now owns the job, or the reaper already closed this one. The job and its current attempt update together, and the transaction checks affected rows.
+Both run in one short transaction. It first locks the job row with `SELECT ... FOR UPDATE`, if `status = 'running'` and the lease token matches. The job `UPDATE` that follows also requires `lease_expires_at > clock_timestamp()`. It runs while this transaction holds the lock, so expiry is measured after the lock is granted. That needs a separate statement: PostgreSQL evaluates a locking statement's `WHERE` clause before waiting for the lock, and evaluates it again only if the blocking transaction changed the row. If any check fails, the caller gets `ErrLeaseLost` and nothing changes: another attempt now owns the job, or recovery already closed this one. The job and its current attempt update together, and the transaction checks affected rows.
 
 - **Complete:** the job becomes `succeeded` with its result. The attempt becomes `succeeded`.
 - **Fail, retryable, attempts remaining:** the job returns to `queued` with `next_run_at = clock_timestamp() + backoff`, the next scheduling generation, and `last_error`. The attempt becomes `failed`.
@@ -207,10 +207,14 @@ Use a fresh bounded context for finalization, not a handler context that may alr
 
 ### Leases, heartbeats, and recovery (M10)
 
-- **Heartbeat:** while a handler runs, the worker extends `lease_expires_at` every lease/3, conditional on its token and an unexpired lease. If that update affects no row, the lease is lost: the worker cancels the handler's context and must not finalize.
-- **Reaper:** periodically, under `pg_try_advisory_lock`, it locks running jobs whose lease has expired and rechecks expiry under the lock. It closes the attempt as `lease_expired`, then returns the job to `queued` or marks it `dead` if attempts are exhausted. Completion and recovery compete for the same row lock, so only one outcome commits.
-- **Graceful shutdown:** stop claiming, let in-flight jobs finish within a drain timeout, then return unfinished jobs to `queued`: close their attempt, clear the lease, set `next_run_at` to now. A handler that ignores cancellation keeps its slot until the process exits; lease expiry then recovers its job.
-- **Panics:** recovered at the handler boundary and recorded as a retryable failure.
+- **Heartbeat:** while a handler runs, the worker extends `lease_expires_at` every lease/3. Like finalization, the heartbeat locks the row first, then requires its token and an unexpired lease, so an expired lease is never extended. If the heartbeat finds the lease lost, the worker cancels the handler's context.
+- **Local deadline:** if heartbeats cannot get through, the worker cancels the handler one lease after it sent the last successful heartbeat (or the claim). The database set that expiry later, when the statement ran, so the local deadline is never later than the real one.
+- **After a lost lease:** if the handler fails, the worker records nothing, and recovery records the attempt as `lease_expired`. If it succeeds anyway, the worker still calls `Complete`, which commits only if the lease really still holds.
+- **Recovery:** every worker periodically runs one statement that locks running jobs whose lease has expired, with `FOR UPDATE SKIP LOCKED`. It closes each attempt as `lease_expired`, then returns the job to `queued`, due at once, or marks it `dead` if attempts are exhausted. Skipping locked rows means recovery never waits for a job being heartbeated or finalized, and concurrent recoverers take different rows. Completion and recovery compete for the same row lock, so only one outcome commits.
+- **Graceful shutdown:** stop claiming, but let a claim already sent finish. Running handlers then get a drain timeout to finish normally. After it, they are cancelled, and each job a handler gives back is released (`Store.Release`): the attempt is closed as a retryable `worker_shutdown` failure, and the job returns to `queued`, due at once. The attempt counts toward `max_attempts`. A handler that ignores cancellation is reported; its heartbeat stops, so lease expiry recovers its job.
+- **Panics:** recovered at the handler boundary and recorded as a retryable failure with code `panic`. The stack goes to the log, not the database.
+- **Unknown kinds:** a permanent failure with code `unsupported_kind`. It means the API runs a newer catalog than the worker, so deploy workers before the API that accepts a new kind.
+- **Notifications:** with `store.WithNotify`, the insert statement also calls `pg_notify('queueflow_jobs', queue)`. The notification is delivered only if the insert commits. Workers `LISTEN` before their first claim and still poll; retries, releases, and recoveries are found by polling.
 
 Lease validity is checked at the serialized database transition under the row lock. It does not guarantee the commit response reaches the worker before expiry. A worker that loses its lease may still be running its handler, and its external side effects can repeat (see §7).
 

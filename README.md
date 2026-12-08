@@ -6,20 +6,21 @@ QueueFlow is a Go project for learning how to build a durable, at-least-once bac
 
 ## What works today
 
-**M00–M02 and M07–M09 are complete.** QueueFlow can accept jobs over HTTP or from Go, hand them to competing claimers, and record each attempt's outcome:
+**M00–M02 and M07–M10 are complete.** QueueFlow accepts jobs over HTTP or from Go and runs them on workers. The workers renew their leases while handlers run, and they recover the jobs of workers that crash or stop:
 
 | Area | Available now |
 | --- | --- |
-| Store operations | [`Enqueue` and `EnqueueTx`](internal/store/enqueue.go) add jobs, alone or inside the caller's transaction. An optional idempotency key, unique per queue, makes retries safe: the same content returns the first job, and different content is a conflict. [`Claim`](internal/store/claim.go) takes a batch of due jobs from one queue with `FOR UPDATE SKIP LOCKED`, and writes the attempt rows in the same statement. [`Complete` and `Fail`](internal/store/finalize.go) record an outcome only for the current, unexpired lease. Retries are scheduled with full-jitter backoff. |
+| Store operations | [`Enqueue` and `EnqueueTx`](internal/store/enqueue.go) add jobs, alone or inside the caller's transaction. An optional idempotency key, unique per queue, makes retries safe: the same content returns the first job, and different content is a conflict. [`Claim`](internal/store/claim.go) takes a batch of due jobs from one queue with `FOR UPDATE SKIP LOCKED`, and writes the attempt rows in the same statement. [`Complete` and `Fail`](internal/store/finalize.go) record an outcome only for the current, unexpired lease. Retries are scheduled with full-jitter backoff. [`Heartbeat`, `Release`, and `RecoverExpired`](internal/store/lease.go) renew, give back, and recover leases. |
+| Workers | [`cmd/worker`](cmd/worker/main.go) claims due jobs from one queue and runs up to `QUEUEFLOW_CONCURRENCY` handlers at once. Heartbeats renew each lease every lease/3. Every worker returns expired leases to the queue. Shutdown drains running jobs, then releases the rest. A panicking handler fails only its own attempt. New jobs wake idle workers through `LISTEN/NOTIFY`, with polling as the fallback. See [Run a worker](#run-a-worker). |
 | HTTP API | [`cmd/api`](cmd/api/main.go) handles submission with an `Idempotency-Key` header, job and attempt lookup, and health and readiness checks. It decodes requests strictly and maps errors to stable codes. See [Run the API](#run-the-api). |
 | PostgreSQL | A pinned Compose environment and persistent storage. The job and attempt tables have constraints, queues, priorities, and a claim index. Triggers reject illegal state transitions, even from raw SQL. |
 | Go policies | Job states, attempt limits, queue names, error classes, error-text limits, and [backoff](internal/jobs/backoff.go), with table-driven tests. |
 | Migrations | A command that applies pending schema versions transactionally and serializes concurrent migration runners. |
-| Verification | Local and hosted Go checks, and real PostgreSQL tests. These include 8 concurrent claimers over 10,000 jobs, lease checks, retry limits, rollback, and illegal transitions. |
+| Verification | Local and hosted Go checks, and real PostgreSQL tests. These include 8 concurrent claimers over 10,000 jobs, lease checks, retry limits, rollback, and illegal transitions. A process test kills a real worker with `kill -9` mid-job and checks that another worker finishes the job. |
 
-There is no worker process yet. Running jobs, heartbeats, and lease recovery are M10, so submitted jobs wait in `queued` until then. The design is PostgreSQL-only, with no Redis or outbox. [docs/results.md](docs/results.md) explains each milestone's design choices and alternatives, with interview questions.
+Not built yet: metrics and an admin CLI (M11), and benchmarks under load (M12). There is no authentication, so keep the API on loopback. The design is PostgreSQL-only, with no Redis or outbox. [docs/results.md](docs/results.md) explains each milestone's design choices and alternatives, with interview questions.
 
-**Delivery semantics (the target for the full release):**
+**Delivery semantics:**
 - **At-least-once.** A job can run more than once if a worker dies or its lease expires mid-job, so handlers must be idempotent.
 - **Ordering** is best effort by `priority DESC, next_run_at, id`. There is no strict FIFO under concurrency.
 - **States:** jobs go `queued → running → succeeded`, `running → queued` (retry), `running → dead`, and `queued → cancelled`. `succeeded`, `dead`, and `cancelled` are final.
@@ -85,7 +86,7 @@ docker compose exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c '\d j
 
 `jobs` and `job_attempts` hold application data; `goose_db_version` records applied migrations. Migration 00002 removed the M02 `outbox` table. Migrations are embedded in the Go command, run in version order, and use a database advisory lock to serialize competing commands. Each SQL migration and its version record commit together. Add a new numbered SQL file for later changes; never edit an applied migration. Goose tracks versions, not file-content checksums. This command only migrates forward.
 
-The current connection pool has at most four connections. Connection establishment is bounded to five seconds, statements to ten seconds, lock waits to five seconds, and idle transactions to fifteen seconds. A migration run has a thirty-second context, with a separate five-second cleanup deadline for releasing its advisory lock.
+The API and migration pools have at most four connections. A worker's pool has its concurrency plus three: one per handler, and one each for claiming, listening, and lease recovery. Connection establishment is bounded to five seconds, statements to ten seconds, lock waits to five seconds, and idle transactions to fifteen seconds. A migration run has a thirty-second context, with a separate five-second cleanup deadline for releasing its advisory lock.
 
 ## Run the API
 
@@ -110,6 +111,34 @@ curl localhost:8080/readyz
 - Supported kinds are `numbers.aggregate`, `demo.flaky`, and `demo.sleep` ([catalog](internal/catalog/kinds.go)).
 - The full request and error contract is in the [spec](docs/PROJECT_SPEC.md#http-api-m09).
 - The API has no authentication yet, so keep it on loopback.
+- Jobs stay `queued` until a worker runs them; see the next section.
+
+## Run a worker
+
+With `.env` loaded and migrations applied:
+
+```sh
+go run ./cmd/worker
+```
+
+Submit jobs through [the API](#run-the-api) or with `Store.Enqueue` from Go. Each job's status then moves to `succeeded` or `dead`, and `GET /v1/jobs/<job_id>/attempts` shows every attempt. Try `demo.flaky` with `{"fail_times":2}` to watch retries, and `demo.sleep` with `{"ms":5000}` to try a shutdown mid-job.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `QUEUEFLOW_QUEUE` | `default` | The queue to claim from |
+| `QUEUEFLOW_CONCURRENCY` | `4` | Handlers running at once |
+| `QUEUEFLOW_BATCH` | the concurrency | Most jobs per claim (at most 100) |
+| `QUEUEFLOW_LEASE` | `30s` | How long a job is owned without a heartbeat. Heartbeats run every third of this. |
+| `QUEUEFLOW_POLL` | `1s` | How long an idle worker waits before claiming again |
+| `QUEUEFLOW_REAP` | `5s` | How often the worker recovers expired leases |
+| `QUEUEFLOW_DRAIN` | `10s` | How long shutdown waits for running jobs before releasing them |
+| `QUEUEFLOW_NOTIFY` | `true` | Listen for new-job notifications. The API's own `QUEUEFLOW_NOTIFY` (also `true` by default) controls sending them. |
+| `QUEUEFLOW_WORKER_ID` | host-pid-random | Name recorded on each attempt |
+
+- The first SIGINT or SIGTERM starts a graceful shutdown; a second one exits at once.
+- After a crash or `kill -9`, the worker's jobs run again once their leases expire: up to the lease plus one recovery interval.
+- A job can run more than once, so handlers must be idempotent. The built-in kinds are.
+- The worker refuses to start if the database is missing migrations.
 
 ## Run PostgreSQL integration tests
 
@@ -144,6 +173,11 @@ M09's [api_test.go](tests/integration/api_test.go) adds HTTP tests:
 - every validation error;
 - lookups, `404`s, health, and readiness.
 
+M10 adds:
+- [lease_test.go](tests/integration/lease_test.go): heartbeats, release, recovery of expired leases, and notifications;
+- [worker_test.go](tests/integration/worker_test.go): the worker loop, covering retries, panics, lease loss, a blocked heartbeat, drain and release, notification wake-up, and three workers sharing a queue;
+- [process_test.go](tests/integration/process_test.go): the real `cmd/worker` binary, killed with SIGKILL mid-job, drained on SIGTERM, and refused against an old schema.
+
 ## Stop or reset local data
 
 ```sh
@@ -166,8 +200,9 @@ Use this reset only for disposable development data. Integration tests clean up 
 
 Read the code in this order:
 1. [internal/jobs](internal/jobs) for the policies. Start with [status.go](internal/jobs/status.go) and [options.go](internal/jobs/options.go).
-2. [claim.go](internal/store/claim.go) and [finalize.go](internal/store/finalize.go) for the SQL.
+2. [claim.go](internal/store/claim.go), [finalize.go](internal/store/finalize.go), and [lease.go](internal/store/lease.go) for the SQL.
 3. [00002_postgres_only_claims.sql](migrations/00002_postgres_only_claims.sql) for the schema changes and triggers.
+4. [worker.go](internal/worker/worker.go) for the claim loop, heartbeats, recovery, and shutdown.
 
 The comments explain the locking and ordering decisions. Run the policy tests with names and examples visible:
 
@@ -198,4 +233,4 @@ Errors wrap a named sentinel, so callers can use `errors.Is(err, jobs.ErrInvalid
 - [M02 walkthrough](docs/M02_WALKTHROUGH.md): how the database pieces fit together, with interview talking points. The outbox it describes was removed in M07.
 - [Contributor instructions](AGENTS.md): project conventions and testing expectations.
 
-Next is **M10: workers, leases, heartbeats, and crash recovery**. The PostgreSQL-only plan retired M03–M06; see the [roadmap](docs/ROADMAP.md).
+Next is **M11: observability and CLI**: metrics, and a `queueflow` command to inspect, retry, and cancel jobs. The PostgreSQL-only plan retired M03–M06; see the [roadmap](docs/ROADMAP.md).
