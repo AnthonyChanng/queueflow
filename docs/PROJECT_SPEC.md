@@ -1,10 +1,12 @@
 # QueueFlow project specification
 
-Status: the Go policy package and M02's PostgreSQL environment, schema, migration command, and integration tests are implemented. The job submission operation, API, Redis adapter, and worker system are not implemented yet. This document describes the intended system, not guarantees already demonstrated. See [ROADMAP.md](ROADMAP.md) for delivery and verification gates and [AGENTS.md](../AGENTS.md) for development conventions.
+Status: the Go policy package and M02's PostgreSQL environment, schema, migration command, and integration tests are implemented. Claiming, finalization, submission, workers, and the HTTP API are not implemented yet. This document describes the intended system, not guarantees already demonstrated. See [ROADMAP.md](ROADMAP.md) for delivery and verification gates and [AGENTS.md](../AGENTS.md) for development conventions.
+
+**Design change, 2026-12-08:** QueueFlow is now PostgreSQL-only. The earlier design delivered jobs through Redis Streams, with a transactional outbox and a dispatcher. Workers now claim jobs directly from PostgreSQL with `FOR UPDATE SKIP LOCKED`. One authoritative store removes the dual-write and transport-loss problems the outbox and reconciler existed to solve. The trade-off is that PostgreSQL carries all queue traffic, and that cost must be measured (M12). The lease, attempt, and conditional-finalization rules below are unchanged from the earlier design.
 
 ## 1. Purpose and scope
 
-QueueFlow is a self-hosted background job processing system written in Go. Applications submit supported jobs over HTTP, receive a durable job ID, and poll for status, results, and attempt history. Distributed workers execute registered Go handlers using Redis Streams for delivery and PostgreSQL for durable state.
+QueueFlow is a durable, at-least-once background job queue written in Go on PostgreSQL. Applications enqueue jobs and get a durable job ID. They can enqueue inside their own database transaction, so a job commits or rolls back with the business change that caused it. Workers claim due jobs, run registered Go handlers, and record each attempt, its outcome, and retry schedules in PostgreSQL.
 
 The project is also a learning exercise in Go, transactions, concurrency, failure recovery, and operations. Prefer small modules and explicit control flow. Every reliability claim must eventually have a reproducible failure test.
 
@@ -12,316 +14,212 @@ The project is also a learning exercise in Go, transactions, concurrency, failur
 
 | ID | Requirement |
 | --- | --- |
-| F1 | Validate and durably accept jobs, including during a Redis outage. |
+| F1 | Durably accept jobs, optionally inside the caller's transaction. |
 | F2 | Return job status, bounded results, errors, and ordered attempt history. |
-| F3 | Support optional submission idempotency with conflicting requests rejected. |
-| F4 | Execute registered handlers with bounded worker concurrency and cooperative deadlines. |
-| F5 | Retry transient failures with persisted backoff and jitter; stop at a finite attempt limit. |
-| F6 | Recover abandoned attempts and unfinished work whose Redis messages were lost. |
-| F7 | Preserve terminal failures and attempt history in PostgreSQL for inspection. |
+| F3 | Support optional submission idempotency; concurrent duplicates resolve to one job. |
+| F4 | Claim due jobs by queue and priority, without double-claiming under concurrency. |
+| F5 | Execute registered handlers with bounded worker concurrency and cooperative deadlines. |
+| F6 | Retry transient failures with persisted backoff and jitter; stop at a finite attempt limit. |
+| F7 | Recover jobs whose worker died or lost its lease, and preserve terminal failures for inspection. |
 | F8 | Run locally with Docker Compose and verify behavior in GitHub Actions. |
-| F9 | Expose structured logs, health/readiness, metrics, and reproducible benchmarks. |
+| F9 | Expose structured logs, metrics, a CLI, and reproducible benchmarks and chaos tests. |
 
-The first complete local release uses one logical queue, one consumer group, one trusted deployment, and workers with the same handler registry. Start with `numbers.aggregate` as a deterministic handler and add `demo.flaky` for controlled failures. The flaky handler uses the persisted attempt number, not a process-local counter. A real report integration comes later.
+Exclusions for the initial release: arbitrary uploaded code, multi-tenancy, public unauthenticated hosting, strict FIFO execution, cron scheduling, workflows/DAGs, cancelling a running job, a dashboard, Kubernetes, and cloud deployment. Docker Compose is a local environment, not a high-availability deployment.
 
-Initial exclusions: arbitrary uploaded code, multi-tenancy, public unauthenticated hosting, strict FIFO execution, priorities, cron scheduling, workflows/DAGs, cancellation, manual requeue, long-running jobs requiring heartbeats, a dashboard, Kubernetes, and AWS deployment. A Go client and custom-worker example follow the reliable local release. Docker Compose is a local environment, not a high-availability deployment.
+## 2. Architecture decisions
 
-## 2. Architecture review and decisions
-
-The proposed division of responsibilities is sound. The transactional outbox, database claims, and acknowledgment ordering are the right foundation. The following changes close gaps in the supplied plan.
-
-| Issue or detail to settle | Decision and reason |
+| Question | Decision and reason |
 | --- | --- |
-| The roadmap adds the outbox after the first functioning queue. | Introduce it with the first persistent submission. Job creation and dispatch intent must commit together from the start; otherwise an API/Redis dual write can strand an accepted job. |
-| The simplified claim query also steals expired running jobs. | Separate execution claims from expired-attempt recovery. Recovery closes the previous attempt and either schedules a retry or marks the job `dead`, including when the final attempt expires. |
-| Messages contain only a job ID. | Include a scheduling generation. An old delivery must not claim a newer retry, even after that retry becomes due. |
-| The distinction between lease ownership and physical execution needs an explicit contract. | A lease conditionally authorizes database transitions. It cannot stop a paused handler from continuing or undo an external side effect. Preserve the plan's requirement for handler-level idempotency where effects matter. |
-| A 30-second handler limit is treated as enforceable in-process. | Go cancellation is cooperative. Require handlers to observe context, retain capacity until they exit, and document process isolation as a later option for hard termination. |
-| A failed claim could be treated as safe to acknowledge. | Classify why claiming failed. A live lease, future schedule, or unknown database outcome must remain recoverable. |
-| Reconciliation appears late in the roadmap without a concrete repair protocol. | The outbox covers publication failures, but a recorded publication can later disappear from Redis. Define reconciliation from PostgreSQL and require it before claiming recovery from message loss. |
-| Idempotency equality and race behavior are underspecified. | Enforce uniqueness in PostgreSQL and compare a normalized request fingerprint, including concurrent submissions. |
-| Operational bounds are unspecified. | Bound payloads, results, reads, handler concurrency, network calls, and recovery batches. Define retention and readiness explicitly. |
-
-The outbox solves a database/message dual write but can publish duplicates; consumers must tolerate them. This is the behavior described in the [transactional outbox pattern](https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/transactional-outbox.html).
-
-PostgreSQL alone could implement this queue with fewer moving parts. Keeping Redis Streams is an intentional learning and delivery-layer choice, not a throughput claim. PostgreSQL remains on the execution path for every attempt and may be the bottleneck. Measure before optimizing.
+| Transport | PostgreSQL only. Workers claim with `FOR UPDATE SKIP LOCKED`, which PostgreSQL documents for queue-like tables with competing consumers. There is no second system whose state can disagree with the database. See [PostgreSQL locking clauses](https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE). |
+| Who owns a running job | The claim's `lease_token`, a fresh UUID per attempt, not the worker ID. A worker that loses a lease and later claims the same job again holds a different token, so it cannot finalize the earlier attempt by mistake. The worker ID is recorded on the attempt row for diagnosis. |
+| Expired leases | Claims take only `queued` jobs. A separate recovery transaction (the reaper, M10) closes an expired attempt as `lease_expired`, then retries or kills the job. Claiming never steals a `running` row. |
+| State transitions | A trigger enforces the allowed job and attempt transitions. CHECK constraints validate one row's values but cannot compare old and new values. |
+| Retry timing | Persisted on the job as `next_run_at`, computed with jittered exponential backoff. No sleeping worker owns a retry, and the chosen time survives restarts. |
+| Waking idle workers | Polling, with `LISTEN/NOTIFY` on enqueue as an optional fast path (M10). Notifications are hints; correctness never depends on receiving one. |
+| Transactional enqueue | `EnqueueTx` inserts into the caller's transaction. It replaces the outbox's purpose: a job and the business change that caused it commit together. |
+| Lease time | PostgreSQL's clock. Every eligibility and expiry check uses `clock_timestamp()` after the row lock is held, not a worker's clock or a transaction-start timestamp. |
 
 ## 3. Components and boundaries
 
 ```mermaid
 flowchart LR
-    C[Client] -->|Submit / poll| A[Go HTTP API]
-    A -->|Job + outbox transaction / reads| P[(PostgreSQL)]
-    P -->|Due outbox rows| D[Dispatcher]
-    D -->|XADD| R[(Redis Streams)]
-    R -->|Delivery / reclaim| W[Go workers]
-    W -->|Claim / attempt / outcome| P
-    W -->|XACK after durable resolution| R
-    E[Reconciler] -->|Expire leases / repair dispatch intent| P
+    App[Application] -->|Enqueue / EnqueueTx / read| P[(PostgreSQL)]
+    C[HTTP client] -->|Submit / poll| A[Go HTTP API]
+    A -->|Enqueue / read| P
+    W[Go workers] -->|Claim / heartbeat / complete / fail| P
+    R[Reaper] -->|Close expired attempts| P
 ```
 
 | Component | Owns |
 | --- | --- |
-| API | HTTP validation, submission idempotency, durable acceptance, status queries. No direct Redis publishing. |
-| PostgreSQL | Authoritative job state, immutable request data, attempts, leases, retry schedules, outbox, dead-letter records. |
-| Dispatcher | Publishing due outbox rows and recording successful publication. It does not run handlers. |
-| Redis Streams | Transport entries, consumer-group delivery, pending-entry tracking, acknowledgments. It is not authoritative job storage. |
-| Worker | Bounded delivery consumption, transactional execution claims, handler invocation, conditional outcome commits, acknowledgments. |
-| Reconciler | PostgreSQL-driven expired-attempt recovery and repair of dispatch intent for overdue queued jobs. |
+| PostgreSQL | Authoritative job state, immutable request data, attempts, leases, retry schedules, dead-letter records. |
+| `internal/store` | SQL and transaction boundaries for enqueue, claim, heartbeat, complete, fail, and recovery. |
+| `internal/jobs` | Domain types, validation, and retry policy, independent of storage. |
+| Worker pool | Bounded claiming and execution, heartbeats, handler invocation, graceful shutdown. |
+| Reaper | Closes expired attempts and retries or kills their jobs. Any worker may run it; an advisory lock keeps one sweep at a time. |
+| HTTP API (M09) | HTTP validation and submission/status endpoints over the same store operations. |
+| CLI (M11) | `enqueue`, `stats`, `inspect`, `retry`, `cancel`, `migrate`. |
 
-Use three initial binaries: `cmd/api`, `cmd/worker`, and `cmd/dispatcher`. The dispatcher hosts separately testable publishing and reconciliation loops. Workers may invoke the same expired-attempt recovery operation when a reclaimed delivery reveals an expired lease. Both paths use the same database transaction; neither owns a separate state machine.
-
-Use the standard library (`net/http`, `context`, `encoding/json`, `log/slog`) first, `pgx/v5` for PostgreSQL, `go-redis/v9` for Redis, and the Prometheus Go client when metrics are introduced. Choose and pin supported toolchain, library, and container versions in their implementation milestones. The Streams adapter requires `XAUTOCLAIM`; test its response handling against the pinned Redis version rather than depending on newer optional commands.
-
-Planned structure; create directories only when they acquire real code:
+Use the standard library (`net/http`, `context`, `encoding/json`, `log/slog`) and `pgx/v5`, with Goose for migrations. Add a dependency only for a current need and explain it. Planned structure; create directories only when they acquire real code:
 
 ```text
-cmd/{api,worker,dispatcher}  configuration, wiring, process lifecycle
-internal/api                HTTP transport and middleware
-internal/jobs               domain types, validation, retry policy
-internal/store              PostgreSQL queries and transaction boundaries
-internal/queue              Redis Streams adapter
-internal/worker             execution, capacity, recovery coordination
-internal/dispatcher         outbox publishing
-internal/reconciler         expired-attempt and delivery repair loops
-internal/handlers           registered demonstration handlers
-migrations                  ordered SQL schema changes
-tests/integration           real PostgreSQL/Redis and process-failure tests
-benchmarks                  load drivers and measured reports
-.github/workflows           incremental CI checks
-docs                        specifications and operating notes
+cmd/{migrate,worker,api,queueflow,bench}   configuration, wiring, process lifecycle
+internal/jobs                              domain types, validation, retry policy
+internal/store                             PostgreSQL queries and transaction boundaries
+internal/worker                            pool, heartbeats, reaper, shutdown
+internal/api                               HTTP transport (M09)
+migrations                                 ordered SQL schema changes
+tests/integration                          real PostgreSQL and process-failure tests
+docs                                       specifications, results, operating notes
 ```
 
-## 4. API and handler contract
+## 4. Job contract
 
-### HTTP behavior
+### Enqueue
 
-| Endpoint | Contract |
-| --- | --- |
-| `POST /v1/jobs` | Return `202 Accepted` with job ID, current status, and `Location` only after the job and initial outbox row commit. A matching idempotent replay returns `200 OK` and the existing ID/current state. |
-| `GET /v1/jobs/{id}` | Return state, attempt count/limit, timestamps, next eligible time, result when successful, and a sanitized last error when present. Unknown ID: `404`. |
-| `GET /v1/jobs/{id}/attempts` | Return attempts ordered by attempt number. At most ten attempts in this release, so pagination is unnecessary. Unknown job: `404`. |
-| `GET /healthz` | Process liveness; a dependency outage alone does not make the process dead. |
-| `GET /readyz` | Role-specific readiness using bounded dependency checks. API needs PostgreSQL and schema compatibility; worker/dispatcher need PostgreSQL and Redis. Return `503` when not ready. |
-| `GET /metrics` | Prometheus metrics on an internal listener once observability is implemented. |
+`Enqueue(ctx, queue, kind, payload, options)` and `EnqueueTx(ctx, tx, ...)` insert a `queued` job and return its ID. Options are priority, a run-at time for delayed jobs, `max_attempts`, and an idempotency key.
 
-Example submission:
+- Omitted `max_attempts` defaults to 3. An explicit value must be from 1 to 10, counting the first attempt, so explicit zero is invalid (`jobs.ResolveMaxAttempts`).
+- Payloads and results are JSON of at most 64 KiB. Stored error summaries are at most 4 KiB. Large inputs and results belong in external storage referenced by an ID.
+- Priority is a `SMALLINT`; higher runs first. Ordering is best effort, by `priority DESC, next_run_at, id`. There is no strict FIFO guarantee under concurrency.
 
-```http
-POST /v1/jobs
-Content-Type: application/json
-Idempotency-Key: aggregate-4821
-
-{"type":"numbers.aggregate","payload":{"numbers":[1,2,3]},"max_attempts":3}
-```
-
-```json
-{"job_id":"8f79b30e-3ad2-4e6b-9c7d-08c29a8bdf42","status":"queued"}
-```
-
-Omitted `max_attempts` defaults to 3; an explicit value must be an integer from 1–10, including the first attempt. Explicit zero is invalid, and JSON `null` is not omission. A queued job is durably accepted; it need not yet have a Redis entry. Retry waiting is represented by `queued` with a future `next_run_at`.
-
-Initial limits: 64 KiB request body, 64 KiB serialized result, and 4 KiB stored error summary. Large inputs/results belong in external storage referenced by an ID. Require JSON, reject unknown envelope fields, duplicate JSON keys, trailing content, and invalid field types. Use `400` for malformed input, `413` for oversized input, `415` for unsupported content type, `422` for unsupported job types or invalid job options/payloads, and `409` for an idempotency conflict. Return a consistent JSON error shape with a stable code and safe message. Use UTC RFC 3339 timestamps.
-
-Redis unavailability does not block acceptance while PostgreSQL can commit and admission limits permit. Database unavailability prevents confirmed acceptance. A lost response or ambiguous commit may still mean the job exists: clients retry with the same idempotency key, not a fresh key. No promise of indefinite acceptance during an outage; finite database capacity and later admission limits apply.
-
-### Submission idempotency
-
-`Idempotency-Key` is optional, opaque, case-sensitive, and limited to 1–128 bytes when present. Without it, each accepted POST creates a new job. In this single-tenant release, uniqueness is deployment-wide. Multi-tenancy would require a tenant-scoped unique constraint and authorization on reads.
-
-Persist a versioned SHA-256 fingerprint of the normalized accepted request: job type, payload, and effective options after defaults. Normalize object key order and insignificant whitespace; preserve array order and JSON numeric tokens without lossy float conversion. Thus `1` and `1.0` may deliberately conflict. Compare fingerprints after a uniqueness conflict; equal content returns the existing job, different content returns `409`. The unique constraint, not a check-then-insert query, resolves concurrent submissions. Treat a missing key as SQL `NULL`.
-
-Keep the key and fingerprint for the lifetime of the job. No automatic job/key deletion is included in the initial release, so deduplication has no expiry yet. Any later retention policy must state when keys can be reused.
+**Idempotency (open; decided in M08).** The schema today has a deployment-wide unique key plus a versioned SHA-256 fingerprint of the normalized request. A repeat with equal content returns the existing job, and different content under the same key is a conflict. The improvement spec proposes a per-queue key that always returns the existing ID. That would drop the conflict check, so a client bug that reused a key for different work would go unnoticed. The recommendation is to keep the conflict check and scope the key per queue. Either way, a unique constraint, not a check-then-insert query, resolves concurrent submissions.
 
 ### Handlers
 
-Handlers are trusted Go code registered when workers start. They receive context, job ID, persisted attempt number, and immutable JSON payload, and return a JSON-serializable result or a classified error. Pass metadata explicitly so a handler can derive a stable external idempotency key from the job ID. Do not use the attempt number for effects that must deduplicate across retries.
+Handlers are trusted Go code registered when workers start. They receive a context, the job ID, the persisted attempt number, and the immutable JSON payload. They return a JSON-serializable result or a classified error (retryable or permanent). Pass metadata explicitly, so a handler can derive a stable external idempotency key from the job ID. Don't use the attempt number for effects that must deduplicate across retries.
 
-API and workers use a shared job-type catalog and payload validation. All workers in the initial group support the same catalog. A worker encountering an unsupported type records a permanent failure with a clear diagnostic rather than spinning forever.
+A handler must propagate its context to I/O and check cancellation in CPU loops. Cancellation is cooperative: a cancel function signals abandonment but cannot stop the code. See the [Go context contract](https://pkg.go.dev/context#CancelFunc). The worker cancels a handler's context when its lease is lost or the process shuts down.
 
-A handler must propagate context to I/O and check cancellation in CPU loops. A cancel function signals abandonment; it does not wait for work to stop. Therefore timeout is a cooperative contract, not a hard execution sandbox. See the [Go context contract](https://pkg.go.dev/context#CancelFunc).
+### HTTP API (M09)
+
+| Endpoint | Contract |
+| --- | --- |
+| `POST /v1/jobs` | `202 Accepted` with job ID and status only after the job commits. A matching idempotent replay returns `200 OK` with the existing job. |
+| `GET /v1/jobs/{id}` | State, attempt count and limit, timestamps, next eligible time, result when successful, sanitized last error. Unknown ID: `404`. |
+| `GET /v1/jobs/{id}/attempts` | Attempts in order. At most ten, so no pagination. Unknown job: `404`. |
+| `GET /healthz`, `GET /readyz` | Liveness, and readiness with a bounded PostgreSQL and schema check. |
+
+Require JSON and reject unknown fields, duplicate keys, trailing content, and wrong types. Errors: `400` malformed, `413` oversized, `415` unsupported content type, `422` unsupported kind or invalid options, `409` idempotency conflict. Use a consistent JSON error shape and UTC RFC 3339 timestamps. A lost response may still mean the job exists, so clients retry with the same idempotency key, not a fresh one.
 
 ## 5. Durable state and invariants
 
-This is a logical schema, not a migration to copy without tests. Use UUID job IDs/lease tokens, `TIMESTAMPTZ` timestamps, constrained status values, foreign keys, and parameterized queries.
-
 | Table | Required data and constraints |
 | --- | --- |
-| `jobs` | ID, kind, immutable payload, status, attempts, max attempts, scheduling generation, next run time, lease token/expiry, result, last error, nullable unique idempotency key, request fingerprint/version, created/updated/finished times. `0 <= attempts <= max_attempts`, `1 <= max_attempts <= 10`, generation starts at 1. |
-| `job_attempts` | Job ID, attempt number, scheduling generation, lease token, worker ID, status, error code/summary, start/finish times. Unique `(job_id, attempt_number)`; positive attempt number. |
-| `outbox` | ID, job ID, scheduling generation, available time, nullable publication time, creation time. Unique `(job_id, scheduling_generation)` and foreign key to job. This is retained dispatch intent, not a write-once event audit log. |
+| `jobs` | ID, queue, kind, immutable payload, status, priority, attempts, max attempts, scheduling generation, next run time, lease token and expiry, result, last error, nullable unique idempotency key, request fingerprint and version, created, updated, and finished times. `0 <= attempts <= max_attempts`, `1 <= max_attempts <= 10`. |
+| `job_attempts` | Job ID, attempt number, scheduling generation, lease token, worker ID, status, error class/code/summary, start and finish times. Primary key `(job_id, attempt_number)`. |
 
-Attempt states: `running`, `succeeded`, `failed`, `timed_out`, and `lease_expired`. Record permanent/retryable classification separately from status. An attempt begins when its claim transaction commits, even if the process dies before invoking the handler. Redis delivery counts are not attempt counts.
+Job states: `queued`, `running`, `succeeded`, `dead`, and `cancelled`. A delayed retry stays `queued` with a future `next_run_at`. Attempt states: `running`, `succeeded`, `failed`, `timed_out`, and `lease_expired`; the error class (retryable or permanent) is recorded separately. An attempt begins when its claim commits, even if the worker dies before calling the handler.
 
-Database constraints enforce valid values and row-local relationships: lease fields are both present only for `running`; terminal jobs have `finished_at`; finished attempts have `finished_at`. Multi-row invariants require transactions and integration tests:
+`scheduling_generation` counts how many times the job has been scheduled. It starts at 1, increases when a failure or recovery schedules another attempt, and is copied onto each attempt row. With no message transport it no longer guards deliveries; it remains a record of scheduling history.
 
-1. Every new job and its initial dispatch intent commit together.
-2. Every retry transition and its new dispatch intent commit together.
-3. A claim increments attempts, creates exactly one attempt row, and assigns a fresh lease token atomically.
-4. Only the current unexpired lease may commit a handler outcome. A token match alone after expiry is insufficient.
-5. Job outcome and attempt outcome commit together. Retry scheduling is part of that transaction.
-6. Every expired attempt is closed exactly once; an exhausted job reaches `dead` without requiring another successful claim.
-7. Terminal jobs never become executable again in this release.
-8. Repeated transport delivery alone neither increments attempts nor changes terminal state.
+Constraints enforce values and row-local relationships: lease fields are present exactly when `running`, terminal jobs have `finished_at`, results belong only to succeeded jobs, and failed attempts have an error class. A trigger enforces transitions:
 
-Add indexes for unpublished outbox rows ordered by `(available_at, id)`, queued jobs ordered by `(next_run_at, id)`, and running jobs ordered by `(lease_expires_at, id)`. The unique attempt index already supports job-prefix lookups; avoid a redundant standalone job ID index unless query plans justify it.
+| Table | Allowed transitions | Everything else |
+| --- | --- | --- |
+| `jobs` | `queued → running`, `queued → cancelled`, `running → succeeded`, `running → queued` (retry), `running → dead` | Rejected. `succeeded`, `dead`, and `cancelled` are final. |
+| `job_attempts` | `running → succeeded`, `failed`, `timed_out`, or `lease_expired` | Rejected. A finished attempt is final. |
 
-M02 implements this schema in [migration 00001](../migrations/00001_initial_schema.sql). Payload and result use PostgreSQL `json` to retain numeric spelling and apply serialized byte limits without `jsonb` reformatting. Fingerprints are 32-byte `BYTEA` values with a positive version. Non-queued jobs require at least one attempt, results belong only to successful jobs, and finish timestamps are absent for unfinished rows. Failed attempts require a separate `retryable` or `permanent` error class; running and successful attempts have none. Foreign keys do not cascade deletes. These constraints do not enforce immutable request data or cross-table transitions; those remain the responsibility of the upcoming store operations and their tests.
+Multi-row invariants need transactions and integration tests:
 
-## 6. Job lifecycle and transaction protocol
+1. A claim moves the job to `running`, increments `attempts`, assigns a fresh lease token and expiry, and inserts exactly one `running` attempt row, all atomically.
+2. Only the current, unexpired lease can record an outcome. A matching token after expiry is not enough.
+3. A job's outcome and its attempt's outcome commit together, and retry scheduling is part of that transaction.
+4. Every expired attempt is closed exactly once, and an exhausted job reaches `dead` without another claim.
+5. Terminal jobs never become runnable again in this release.
+6. Committed attempts never exceed `max_attempts`.
+
+Indexes: `(queue, priority DESC, next_run_at, id) WHERE status = 'queued'` for claims, and `(lease_expires_at, id) WHERE status = 'running'` for the reaper. Payload and result use `json`, not `jsonb`, to keep the submitted numeric spelling and apply byte limits without reformatting. Foreign keys do not cascade deletes.
+
+## 6. Lifecycle and transaction protocol
 
 ```mermaid
 stateDiagram-v2
-    [*] --> queued: submission + outbox commit
-    queued --> running: due generation claimed + attempt created
-    running --> succeeded: valid lease + result commit
-    running --> queued: retryable failure or expired lease / attempts remain
+    [*] --> queued: enqueue commits
+    queued --> running: claim + attempt row
+    queued --> cancelled: cancel before running
+    running --> succeeded: valid lease + result
+    running --> queued: retryable failure or expired lease, attempts remain
     running --> dead: permanent failure or attempts exhausted
     succeeded --> [*]
     dead --> [*]
+    cancelled --> [*]
 ```
 
-For recovery, `running -> queued` first closes the expired attempt and creates the next generation's outbox row. A different transaction later claims that queued generation. There is no direct `running -> running` takeover.
+### Claim
 
-### Submission and publication
+One statement claims a batch for one queue and records the attempts:
 
-1. Validate the request and idempotency key. In one PostgreSQL transaction, insert `jobs(status=queued, attempts=0, generation=1)` and its due outbox row, or resolve the idempotent replay. Commit before returning acceptance.
-2. Dispatcher selects one due unpublished outbox row using `FOR UPDATE SKIP LOCKED` in a short transaction. Publish an envelope containing `schema_version`, `outbox_id`, `job_id`, and `scheduling_generation` with `XADD`.
-3. Only after Redis reports success, set `published_at` and commit. A crash or uncertain response before that commit leaves the row eligible for republishing. Duplicate entries are expected.
+1. Select up to `limit` rows that are `queued`, in the queue, due (`next_run_at <= clock_timestamp()`), and below their attempt limit. Order by `priority DESC, next_run_at, id`, with `FOR UPDATE SKIP LOCKED`, so concurrent claimers skip each other's rows instead of waiting.
+2. Set them `running`, increment `attempts`, assign `lease_token = gen_random_uuid()` and `lease_expires_at = clock_timestamp() + lease`.
+3. Insert one `running` attempt row per job with the attempt number, generation, token, and worker ID.
 
-For the first dispatcher, keep the row lock across one strictly bounded Redis call. This is an explicit simplicity tradeoff: Redis latency holds a database connection, so set network/transaction timeouts, use small batches, and back off outside transactions on failure. Never sleep while holding the transaction open. If measurements justify publish leases later, design their expiry and fencing separately. PostgreSQL documents `SKIP LOCKED` as appropriate for competing consumers of queue-like tables; it does not make PostgreSQL and Redis atomic. See [PostgreSQL locking clauses](https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE).
+The worker runs a handler only after the claim commits. If the commit outcome is unknown, it must not run the job; the lease expires and the reaper recovers the attempt.
 
-### Claim and execution
+### Complete and fail
 
-1. Reserve worker capacity before reading or reclaiming a delivery. Validate the envelope.
-2. Lock the job row in a short PostgreSQL transaction. Claim only if it is `queued`, its generation matches the delivery, `next_run_at` is due, and `attempts < max_attempts`.
-3. Increment attempts, assign a fresh lease token/expiry, set `running`, and insert the attempt record in the same transaction. Invoke the handler only after a confirmed commit.
-4. If the claim commit is ambiguous, read back the attempt/token and current lease before deciding whether execution is authorized. If that cannot be established, do not execute or acknowledge; recovery will close the attempt if necessary.
-5. Run the handler outside database transactions. The timeout budget starts with the claim, not after unbounded buffering or setup. An already exhausted budget must not start useful work.
-6. Commit success, retry, or permanent failure using a fresh bounded finalization context, not an already canceled handler context. Lock and verify status, attempt, generation, token, and unexpired lease; update the attempt and job atomically.
-7. Acknowledge the delivery only after a confirmed durable resolution. On ambiguous completion, read state before retrying finalization; do not rerun the handler to resolve a commit error.
+Both run in one short transaction that locks the job row and checks `status = 'running'`, the lease token, and `lease_expires_at > clock_timestamp()`. If any check fails, the caller gets `ErrLeaseLost`: another attempt now owns the job, or the reaper already closed this one. The job and its current attempt then update together, and the transaction checks affected rows.
 
-Use PostgreSQL time for scheduling and lease eligibility. Acquire the row lock, then evaluate current database time for the transition; do not use a transaction-start timestamp captured before a long lock wait. `now()` is fixed at transaction start, while `clock_timestamp()` returns actual current time. Keep transactions and lock waits bounded. See [PostgreSQL current date/time functions](https://www.postgresql.org/docs/current/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT).
+- **Complete:** the job becomes `succeeded` with its result. The attempt becomes `succeeded`.
+- **Fail, retryable, attempts remaining:** the job returns to `queued` with `next_run_at = clock_timestamp() + backoff`, the next scheduling generation, and `last_error`. The attempt becomes `failed`.
+- **Fail, permanent or exhausted:** the job becomes `dead` with `last_error` and `finished_at`. The attempt becomes `failed`.
 
-Lease validity is checked at the serialized database transition under the row lock. It is not a guarantee that the commit response reaches the worker before the expiry timestamp. Recovery cannot replace that lease while the finalization transaction holds the lock.
+Use a fresh bounded context for finalization, not a handler context that may already be cancelled. Never run handlers or sleep inside a transaction. Lock order is the job row, then its attempt row.
 
-### Delivery disposition
+**Backoff:** full jitter, `delay = random[0, 1) × min(cap, base × 2^attempts)`, where `attempts` counts attempts made so far. The defaults are base 1 second and cap 10 minutes, both configurable. Randomness is injectable so tests can check the bounds. Full jitter spreads retries of jobs that failed together, at the cost of sometimes retrying almost at once.
 
-| Observed durable state | Worker action |
-| --- | --- |
-| Matching, due queued generation with budget | Claim transaction; execute only on success. |
-| `succeeded` or `dead` | Acknowledge without invoking the handler. |
-| Older generation than the job | Acknowledge; the newer transition already durably owns further work. |
-| Current generation with an unexpired running lease | Do not execute and leave pending. Revisit with recovery; Redis ownership is not execution authority. |
-| Current generation queued but not due | Leave pending; do not bypass the stored schedule. |
-| Expired running lease | Invoke expired-attempt recovery; acknowledge the old delivery after the resulting retry/dead transaction is confirmed. |
-| Database unavailable or outcome unknown | Do not execute or acknowledge. Back off. |
-| Malformed envelope, impossible future generation, or confirmed nonexistent job | Do not execute. Record a bounded diagnostic/metric and acknowledge the unusable entry. Database lookup errors are not proof that a job is missing. |
+### Leases, heartbeats, and recovery (M10)
 
-Initialize the group at `0-0` with `MKSTREAM` so existing entries are eligible; tolerate an already-existing group. Consume new entries with `XREADGROUP ... >` and use bounded `XAUTOCLAIM` scans for pending work. Maintain the returned reclaim cursor across calls and revisit after a completed scan. These are distinct paths: new-message reads do not recover abandoned pending deliveries. See [group creation](https://redis.io/docs/latest/commands/xgroup-create/), [group reads](https://redis.io/docs/latest/commands/xreadgroup/), and [pending recovery](https://redis.io/docs/latest/commands/xautoclaim/).
+- **Heartbeat:** while a handler runs, the worker extends `lease_expires_at` every lease/3, conditional on its token and an unexpired lease. If that update affects no row, the lease is lost: the worker cancels the handler's context and must not finalize.
+- **Reaper:** periodically, under `pg_try_advisory_lock`, it locks running jobs whose lease has expired and rechecks expiry under the lock. It closes the attempt as `lease_expired`, then returns the job to `queued` or marks it `dead` if attempts are exhausted. Completion and recovery compete for the same row lock, so only one outcome commits.
+- **Graceful shutdown:** stop claiming, let in-flight jobs finish within a drain timeout, then return unfinished jobs to `queued`: close their attempt, clear the lease, set `next_run_at` to now. A handler that ignores cancellation keeps its slot until the process exits; lease expiry then recovers its job.
+- **Panics:** recovered at the handler boundary and recorded as a retryable failure.
 
-### Failures and retry scheduling
+Lease validity is checked at the serialized database transition under the row lock. It does not guarantee the commit response reaches the worker before expiry. A worker that loses its lease may still be running its handler, and its external side effects can repeat (see §7).
 
-Retryable failures include transient dependency errors, cooperative timeouts, and expired leases. Permanent failures include unsupported types, invalid persisted payloads, and deterministic invalid/oversized results. Recover handler panics at the invocation boundary, record a sanitized failure, and apply the bounded retry policy. Infrastructure failures before a claim do not consume an attempt; a committed claim always does.
+## 7. Reliability contract and limits
 
-For failed attempt number `n`, choose equal jitter:
-
-```text
-cap(n)   = min(60 seconds, 2 seconds * 2^(n - 1))
-delay(n) = cap(n)/2 + uniform(0, cap(n)/2)
-```
-
-Only compute a retry when attempts remain. Persist the selected `next_run_at = database_time + delay` and set the new outbox row's `available_at` to the same value. Clear the lease, increment scheduling generation, and return the job to `queued` in that transaction. No sleeping worker owns the retry. Randomness is injectable in tests; the chosen timestamp survives restarts.
-
-If no attempts remain or the failure is permanent, clear the lease and mark the job `dead` with the final error and finish time. PostgreSQL is the initial durable dead-letter store. A separate Redis dead-letter stream is unnecessary for inspection through the job/attempt endpoints.
-
-## 7. Recovery, deadlines, and shutdown
-
-### Two independent recovery paths
-
-Pending-entry recovery finds deliveries whose consumers stopped acknowledging. It does not establish whether a database lease is expired. A worker can still be running while its Redis entry looks idle, so every recovered delivery must pass the PostgreSQL checks above.
-
-Database reconciliation provides recovery even when Redis has lost the entry, stream, or consumer group. Run bounded scans with indexes, stable ordering, and row locking; tolerate multiple reconcilers:
-
-1. **Expired running jobs:** lock the job and recheck expiry, close its current attempt as `lease_expired`, and perform the retry/dead transition. Do not filter out exhausted attempts before this scan; they still need finalization. Completion and expiry compete for the same row, so only one outcome can commit.
-2. **Overdue queued jobs:** keep the current generation unchanged. If its retained outbox row is unpublished, leave publication to the dispatcher. If the row is published and both the job's due time and the publication are older than the repair grace period, reset `published_at` to `NULL` under lock. This re-arms the same dispatch instruction. A missing current-generation outbox row is repaired by an insert under the unique constraint and reported as an invariant violation.
-3. **Republication:** the dispatcher publishes the re-armed row normally. There may already be a usable delivery in Redis; duplicate generation checks make this safe. Never reset attempts, move `next_run_at`, or advance generation merely because a queued delivery appears lost.
-
-The retained outbox row is intentionally mutable: `published_at` means the latest recorded publication since its last re-arm, not proof of permanent broker possession. Keeping one row per job/generation bounds repair metadata. Lock order for transactions that touch multiple records is job, attempt, then outbox. The publisher locks only outbox rows and must not subsequently lock jobs, avoiding a reverse lock order.
-
-Use a 120-second repair grace period and 5-second scan interval initially. These are tuning defaults, not recovery latency guarantees. A slow but healthy backlog can cause redundant publications; rate-limit and batch repairs, monitor their rate, and avoid repeatedly scanning only the first page. Recovery requires available dependencies, surviving PostgreSQL data, and sufficient processing capacity. Older queued messages remain usable because repair does not advance their generation.
-
-Recreate a missing consumer group at `0-0`, then continue normal reads/recovery. Deleted stream entries may already be absent from the pending list; `XAUTOCLAIM` cannot recreate their payload. Its documented handling of deleted entries reinforces the need for database reconciliation. See [XAUTOCLAIM behavior](https://redis.io/docs/latest/commands/xautoclaim/).
-
-### Initial timing and concurrency settings
-
-| Setting | Initial value / rule |
-| --- | --- |
-| Handler timeout | 30 seconds from claim, cooperative. |
-| PostgreSQL lease | 45 seconds from claim, leaving time for finalization. |
-| Redis reclaim idle threshold | 60 seconds, greater than the normal execution/finalization envelope. |
-| Attempts | Default 3; allowed range 1–10. |
-| Worker concurrency | Start at 1; later make configurable with a bounded pool. |
-| Read/reclaim batch | No greater than currently reserved execution capacity. |
-| Shutdown grace | Initially 40 seconds, with container termination grace longer than that. |
-
-Validate timing relationships at startup. These margins reduce unnecessary reclaims; correctness still comes from database conditions. Leases are not renewed in the initial release. Returning after the handler deadline is a timeout even if a handler reports success, and returning after lease expiry cannot commit an outcome.
-
-On shutdown, stop intake/reclaim first, drain active work within the grace period, and give finalization a bounded context. Do not release a pool slot while its handler goroutine is still alive. If a handler ignores cancellation, it can occupy capacity until process exit; process supervision and lease recovery handle the abandoned attempt. Do not spawn replacements without limit. When finalization cannot be confirmed, leave the delivery unacknowledged and let the lease expire. Application retries and reconnects remain necessary after startup; container health checks alone do not handle runtime outages.
-
-## 8. Reliability contract and limits
-
-These guarantees are targets for the complete local release and apply only after the associated roadmap tests pass.
+These are targets for the complete local release. Each applies only after the matching roadmap tests pass.
 
 | Property | Promise and boundary |
 | --- | --- |
-| Durable acceptance | A successful initial `202` means job and outbox are committed in PostgreSQL. Durability is bounded by PostgreSQL storage/WAL configuration and its failure model, not by HTTP or Redis. |
-| Eventual dispatch | Due committed work is republished until it can be processed, assuming dependencies recover, maintenance loops run, compatible workers exist, and capacity is sufficient. |
-| At-least-once processing model | Publication, delivery, and handler attempts may repeat. Even a committed attempt can expire before the handler starts. No exactly-once handler execution or external-effect guarantee. |
-| Claim exclusion | At most one current database execution lease per job. Atomic checks serialize claims; an old process may still be physically executing after expiry. |
-| Outcome protection | Only the current valid lease can finalize. Completed job/attempt state resists stale writes and late acknowledgments. |
-| Retry bounds | Committed attempts never exceed `max_attempts`; expired final attempts become `dead`. Delivery retries do not consume this budget. |
-| Schedule safety | A handler is never authorized before the database due time for its generation. Dispatch/processing may occur later. |
-| Transport-loss recovery | After reconciliation is implemented, surviving unfinished PostgreSQL jobs remain recoverable even if Redis loses transport state. This does not protect against loss of authoritative PostgreSQL data. |
-| Ordering | No FIFO completion, strict dispatch ordering, or cross-job ordering guarantee. |
-| Availability | Workers can scale horizontally. A single PostgreSQL or Redis instance is still a service dependency; local containers do not provide infrastructure failover. |
+| Durable acceptance | A returned job ID means the job committed in PostgreSQL, bounded by PostgreSQL's storage and WAL configuration. |
+| At-least-once processing | A job may run more than once if a worker dies or loses its lease mid-job. Handlers must be idempotent. There is no exactly-once execution or external-effect guarantee. |
+| Claim exclusion | At most one current lease per job. A worker whose lease expired may still be physically running. |
+| Outcome protection | Only the current, unexpired lease can finalize. Late or stale workers cannot overwrite a newer outcome. |
+| Retry bounds | Committed attempts never exceed `max_attempts`, and expired final attempts become `dead`. |
+| Schedule safety | A job is never claimed before its `next_run_at`. It may run later. |
+| Ordering | Best effort by priority, then due time. No FIFO completion or cross-job ordering guarantee. |
+| Availability | Workers scale horizontally. One PostgreSQL instance is still a single dependency; local containers provide no failover. |
 
-Example of the unavoidable external-effect window: a worker sends an email, then crashes before storing success. Recovery may send it again. The destination must deduplicate using a stable effect key, or participate in an appropriate transaction/outbox protocol. A UUID lease token protects QueueFlow's conditional writes; it is not a monotonically ordered fencing token understood by external systems.
+Example of the unavoidable window: a worker sends an email, then crashes before recording success. Recovery may send it again. The destination must deduplicate using a stable effect key, such as one derived from the job ID. A UUID lease token protects QueueFlow's own conditional writes; it is not an ordered fencing token that external systems understand.
 
-Enable Redis AOF and a persistent volume in the local environment to reduce loss during ordinary restarts, but do not infer zero-loss transport durability from them. Different persistence policies have different loss windows. See [Redis persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/). PostgreSQL storage loss, backup restoration semantics, replicated failover, and regional disaster recovery require a separate deployment design.
+## 8. Operations, observability, and retention
 
-## 9. Operations, observability, and retention
+Configuration comes from validated environment variables with documented defaults and no committed real credentials. PostgreSQL listens on loopback only (default `127.0.0.1:5433`). Authentication, TLS, authorization, quotas, and a secrets strategy are prerequisites for any deployment outside this trusted local scope.
 
-Configuration comes from validated environment variables with documented defaults and no committed real credentials. Bind local API ports to loopback initially and keep PostgreSQL, Redis, and metrics on the private Compose network. M02 additionally exposes PostgreSQL on loopback only (default `127.0.0.1:5433`) so host-run migration and integration-test commands can connect; it is not exposed on other host interfaces. Authentication/TLS, authorization, quotas, and a secrets strategy are explicit prerequisites for deployment outside this trusted local scope, not features implicitly supplied by the architecture diagram.
+Log with `log/slog`, including job ID, attempt, and worker ID. Do not log full payloads, credentials, or unbounded errors. M11 adds metrics: queue depth by state, jobs processed by outcome, enqueue-to-start and handler-duration histograms, and claim batch size. Use bounded labels such as queue, kind, and outcome; job IDs and error strings belong in logs. Exposing metrics in Prometheus format either adds `client_golang`, against the minimal-dependency rule, or hand-writes the text format. Decide in M11.
 
-Emit structured logs with service, worker, job, attempt, generation, and outcome identifiers. Do not log complete payloads, credentials, or unbounded errors. Track accepted/completed/dead counts, attempt outcomes, handler duration, queue waiting time, end-to-end time, outbox age/backlog, expired leases, reclaimed entries, repair publications, and dependency failures. Use bounded labels such as handler kind and outcome; job IDs, tokens, and arbitrary error strings belong in logs, not metric labels.
+The local release keeps all job and attempt history. Before sustained operation, add a tested retention policy that deletes succeeded jobs in batches. That policy must state what happens to idempotency keys of deleted jobs.
 
-Queue wait per attempt is claim time minus that generation's eligible time; end-to-end time is terminal time minus original acceptance time and includes backoff. Use PostgreSQL state for authoritative job counts. Redis pending counts measure delivery state, not the number of running jobs.
+## 9. Acceptance evidence
 
-`XACK` removes pending-entry bookkeeping; it does not delete the underlying stream entry. See [XACK semantics](https://redis.io/docs/latest/commands/xack/). The local release retains stream entries and database history without automatic trimming or deletion, suitable for bounded learning workloads. Report storage growth during benchmarks. Before sustained operation, add an explicitly tested retention policy: do not blindly trim pending/unread entries, delete unfinished jobs, remove their recovery outbox rows, or expire idempotency keys without documenting the contract. A second consumer group would also require revisiting cleanup rules.
-
-## 10. Acceptance evidence
-
-Use real PostgreSQL and Redis for concurrency and transport tests. Unit mocks cannot prove lock, rollback, or consumer-group behavior. Introduce failpoints at transaction/publish/ack boundaries and use process termination for actual crash tests. Tests use isolated databases/stream names and bounded polling rather than relying on fixed sleeps.
+Use real PostgreSQL for concurrency and recovery tests; mocks and SQLite cannot show lock, rollback, or `SKIP LOCKED` behavior. Use isolated schemas, deterministic barriers, and bounded polling, not fixed sleeps. Kill real processes for crash tests.
 
 | Scenario | Required observation |
 | --- | --- |
-| Concurrent identical idempotency keys | One job and initial outbox row; all successful responses reference that ID. Different normalized content yields `409`. |
-| Redis offline during submission | Acceptance commits; due outbox remains recoverable and publishes after Redis returns. |
-| Job/outbox transaction fails | Neither partial job nor partial dispatch intent persists. |
-| Crash after `XADD`, before publication commit | Duplicate delivery is harmless; attempts increase only on valid claims. |
-| Competing claims | One running attempt/lease for the current generation; no attempt-budget overrun. |
-| Crash after claim, before handler | Attempt eventually expires and retries or dies according to its budget. |
-| Crash after outcome commit, before `XACK` | Replay acknowledges without invoking the completed handler again. |
-| Timeout or panic | Attempt is recorded, retry/dead policy applies, and worker capacity remains bounded. |
-| Lease expires on final attempt | Attempt closes and job reaches `dead`, with no additional execution claim. |
-| Stale worker finishes after takeover | Its database update affects no authorized outcome; newer state survives. External side effects remain a separate concern. |
-| Old message arrives during/after retry delay | It cannot claim a newer generation; valid retry cannot start before its persisted due time. |
-| Live lease or early delivery fails claim | Message remains recoverable; no unconditional acknowledgment. |
-| PostgreSQL fails during finalization | No premature acknowledgment; ambiguous commits are resolved by durable state. |
-| Delete a published entry / entire stream and group | Reconciliation republishes unfinished jobs, group initialization works, completed handlers are not rerun. |
-| Concurrent reconcilers and publishers | One retained outbox row per generation; bounded duplicates and no lost retry transition. |
-| SIGTERM / forced worker death | Graceful draining is bounded; unfinished claims recover after expiry. |
-| 1,000 accepted jobs with injected failures | Every ID is accounted for as terminal or explicitly recoverable, with no silent disappearance. |
+| Concurrent claimers | 8 claimers over 10,000 jobs claim every job exactly once; each claim has exactly one attempt row. |
+| Delayed job | Not claimed before its `next_run_at`. |
+| Wrong or expired lease | Complete and fail return `ErrLeaseLost` and change nothing. |
+| Retry to dead | Retryable failures stop at `max_attempts`; a permanent failure stops at once. |
+| Finalization failure | A rollback leaves job and attempt consistent, with no partial outcome. |
+| Illegal transition | The database rejects it even when issued as raw SQL. |
+| Concurrent idempotent enqueue | One job; every caller gets its ID. Different content under the same key conflicts. |
+| Transactional enqueue | A rolled-back caller transaction leaves no job. |
+| Worker killed after claim | The attempt expires and the job retries or dies according to its budget. |
+| Lease expires on the final attempt | The attempt closes and the job reaches `dead` with no further claim. |
+| Stale worker finishes after takeover | Its update affects nothing; the newer attempt's state survives. |
+| SIGTERM | Draining is bounded; unfinished jobs return to `queued`. |
+| Repeated `kill -9` of worker processes | Every job reaches `succeeded`; every extra run is explained by a kill (M12). |
 
-Benchmark only after these gates pass. Compare 1, 2, 4, and 8 worker processes under a fixed per-process concurrency, reporting total concurrency, workload, hardware, software versions, duration, throughput, p50/p95/p99 latency, error rate, and database/Redis utilization. Include both a low-cost handler and a slower handler to expose coordination versus execution costs. No throughput number or resume claim is valid until measured.
+Benchmark only after these gates pass. Report workload, worker and batch configuration, hardware, software versions, how PostgreSQL was hosted, throughput, p50/p95/p99 latency, and failures. Run each configuration three times and report the median and range. No throughput number or resume claim is valid until it has been measured.

@@ -1,10 +1,10 @@
 # QueueFlow incremental roadmap
 
-This roadmap implements [PROJECT_SPEC.md](PROJECT_SPEC.md) in small, independently verifiable steps. Follow [AGENTS.md](../AGENTS.md) for conventions. Each milestone builds on its listed dependencies, but its behavior can be checked without implementing later milestones. Complete only the scope requested for a session.
+This roadmap implements [PROJECT_SPEC.md](PROJECT_SPEC.md) in small, independently verifiable steps. Follow [AGENTS.md](../AGENTS.md) for conventions. Complete only the scope requested for a session.
 
-Status: **M00–M02 complete; M03–M16 not started.** The repository contains the Go policy package, PostgreSQL Compose environment, schema, migration command, unit/integration tests, and CI workflows. Job submission, HTTP, Redis, and worker execution are not implemented yet. A milestone is complete only after its exit checks pass; record the evidence when updating this file.
+Status: **M00–M02 complete; M07 is next.** The repository contains the Go policy package, PostgreSQL Compose environment, schema, migration command, unit/integration tests, and CI workflows. Claiming, submission, workers, and the HTTP API are not implemented yet. A milestone is complete only after its exit checks pass; record the evidence when updating this file.
 
-The main change from the supplied five-stage plan is sequencing: the outbox starts with durable submission, claims precede execution, and CI starts with the first package. Recovering lost Redis state is a required reliability gate, not an optional claim attached to the first happy path.
+**Plan change, 2026-12-08.** QueueFlow became PostgreSQL-only: workers claim directly from PostgreSQL, with no Redis Streams, outbox, or dispatcher. The milestones now follow [QueueFlow_improvements.md](../QueueFlow_improvements.md) and keep its numbers. M03–M06 (outbox submission, HTTP API over Redis, Streams adapter, dispatcher) are retired. The HTTP API returns as M09. Every milestone ends with `go test -race ./...`, passing integration tests against real PostgreSQL, a commit, and an entry in [results.md](results.md) explaining what changed and why.
 
 ## M00 — Architecture and project guidance
 
@@ -42,152 +42,72 @@ All baseline checks passed locally on macOS arm64 with checksum-verified Go 1.27
 
 The migration CLI applied one migration on an empty database and zero on subsequent runs. A stored marker and migration history survived Compose container removal/recreation with the named volume retained; the CLI again applied zero migrations. No test schemas remained afterward. The disposable verification project and its volume were removed. Setup, inspection, and destructive local reset commands are documented in [README.md](../README.md); [M02_WALKTHROUGH.md](M02_WALKTHROUGH.md) explains the implementation. On 2026-12-01, both hosted GitHub Actions jobs passed for the initial published commit `377f1f9`: [Go baseline and PostgreSQL integration results](https://github.com/AnthonyChanng/queueflow/actions/runs/46801979565). These checks establish schema and transaction behavior; the atomic submission operation remains M03.
 
-## M03 — Atomic submission and idempotency
+## M03–M06 — Retired
+
+These covered the Redis-based design: atomic job-plus-outbox submission, an HTTP API, the Redis Streams adapter, and the outbox dispatcher. The PostgreSQL-only plan has no outbox or transport. Submission is now M08, and the HTTP API is M09.
+
+## M07 — Claim, complete, fail
 
 **Depends on:** M02.
 
-Implement a store operation that persists the job and generation-1 outbox together. Add normalized request fingerprinting and conflict-safe idempotency resolution. No HTTP or Redis is necessary for this milestone.
+Add a migration with `queue`, `priority`, and the `cancelled` state; replace the due-job index with a claim index on `(queue, priority DESC, next_run_at, id) WHERE status = 'queued'`; drop the unused outbox table; and add a trigger that enforces job and attempt state transitions. Implement store operations: a batched claim with `FOR UPDATE SKIP LOCKED` that creates attempt rows and fresh lease tokens in the same statement; `Complete` and `Fail`, conditional on the current, unexpired lease token; and full-jitter backoff in `internal/jobs`. No worker process yet.
 
-**Exit check:** forced transaction failure leaves neither row; concurrent identical keys create exactly one job/outbox; differing content returns a conflict; omitted/default options and reordered JSON object keys compare as specified. Requests without a key create distinct jobs.
+**Exit check:** 8 concurrent claimers over 10,000 jobs claim each exactly once, with one attempt row per claim. Delayed jobs are not claimed early, and priority and queue are honored. Wrong or expired lease tokens get `ErrLeaseLost` and change nothing. Retryable failures stop at `max_attempts`, and a permanent failure kills the job at once. A forced finalization failure rolls back both rows. Illegal transitions fail even as raw SQL. Backoff bounds are unit-tested.
 
-**Learn:** transaction boundaries, database-enforced uniqueness, and retrying an ambiguous request safely.
+**Learn:** `SKIP LOCKED`, data-modifying CTEs, conditional updates, leases versus worker identity, and database-enforced state machines.
 
-## M04 — Submission and query API
+## M08 — Enqueue with idempotency
 
-**Depends on:** M03.
+**Depends on:** M07.
 
-Add `cmd/api`, `net/http` handlers for submission, job lookup, and attempt lookup, strict JSON/body limits, consistent errors, liveness, and PostgreSQL-based readiness. Register/validate the initial `numbers.aggregate` payload shape in a shared type catalog.
+`Enqueue(ctx, queue, kind, payload, options)` and `EnqueueTx(ctx, tx, ...)` with priority, run-at, `max_attempts`, and an optional idempotency key. Resolve duplicates with the unique constraint (`INSERT ... ON CONFLICT DO NOTHING RETURNING`, then read the existing row), never check-then-insert. First decide the open question in the spec: keep the fingerprint conflict check (recommended), and scope keys per queue or deployment-wide.
 
-**Exit check:** HTTP integration tests verify `202` only after committed job/outbox creation, `200` replay, `409` conflict, validation/size failures, and `404` lookup. The API works without Redis. A failed/lost response can be retried with the same key without creating another job.
+**Exit check:** concurrent identical keys create one job and every caller gets its ID; the chosen conflict rule is tested; a rolled-back caller transaction leaves no job; requests without a key create distinct jobs.
 
-**Learn:** HTTP semantics, handlers, middleware, `httptest`, and durable asynchronous acceptance.
+**Learn:** uniqueness under races, transactional enqueue, and why a fingerprint matters.
 
-## M05 — Redis Streams transport adapter
+## M09 — HTTP submission and query API
 
-**Depends on:** M01, M02.
+**Depends on:** M08.
 
-Add pinned Redis with persistence, its CI service, and a small adapter for group initialization at `0-0`, versioned-envelope publication, bounded group reads, and acknowledgment. Keep execution policy out of the adapter. Reclaim support can arrive in M10.
+Add `cmd/api` with `net/http` handlers for submission, job lookup, and attempt lookup; strict JSON and body limits; consistent errors; and liveness and PostgreSQL-based readiness, as in the spec's HTTP contract.
 
-**Exit check:** publish before and after group creation, read both entries, observe pending bookkeeping, acknowledge, and verify the entry still exists in the stream. Repeated initialization tolerates an existing group. Malformed envelopes produce typed/inspectable errors.
+**Exit check:** HTTP integration tests verify `202` only after the job commits, `200` replay, `409` conflict, validation and size failures, and `404` lookup. A lost response can be retried with the same key without creating another job.
 
-**Learn:** stream IDs, consumers, groups, pending entries, and the difference between acknowledging and deleting.
+**Learn:** HTTP semantics, `httptest`, and durable asynchronous acceptance.
 
-## M06 — Transactional outbox dispatcher
-
-**Depends on:** M03, M05.
-
-Add `cmd/dispatcher` and one-row publication transactions with `SKIP LOCKED`, bounded Redis calls, and retry backoff outside transactions. Honor future `available_at` values and record publication only after `XADD` succeeds. Add deterministic failpoints around the publish/commit boundary.
-
-**Exit check:** future rows are not published early; Redis outage leaves rows pending; recovery publishes them; a crash after `XADD` but before PostgreSQL commit causes a recoverable duplicate. Two dispatchers do not lose rows or hold locks indefinitely during a dependency outage.
-
-**Learn:** the dual-write problem, at-least-once publication, row locking, and timeout tradeoffs.
-
-## M07 — Execution claims and conditional success
-
-**Depends on:** M02, M03.
-
-Implement transactional claim and success operations without a running worker. Claims check current generation, due time, state, and budget; create an attempt and lease atomically. Success checks the valid lease and finalizes the job/attempt together. Expose explicit claim outcomes so callers can distinguish terminal, stale, busy, and early deliveries.
-
-**Exit check:** concurrent claims produce one current lease/attempt; early and stale-generation deliveries cannot claim; expired or wrong tokens cannot finalize; success rollback preserves consistent job/attempt state. Document and test read-back behavior for an unknown claim/outcome commit.
-
-**Learn:** row locks, conditional updates, current database time, and authority versus delivery ownership.
-
-## M08 — One complete successful job
-
-**Depends on:** M04, M05, M06, M07.
-
-Add `cmd/worker`, one execution slot, and the deterministic `numbers.aggregate` handler. Reserve capacity before reading, execute only after a confirmed claim, commit success before acknowledgment, and safely leave unresolved work pending. Add container builds and Compose wiring for API, dispatcher, and worker.
-
-**Exit check:** submit through HTTP and observe the result/attempt. Interrupt acknowledgment after a committed success, then publish the same envelope again in the test; the worker acknowledges that duplicate without invoking the completed handler. Automatic recovery of the original pending entry belongs to M10 and is not required for this milestone.
-
-**Learn:** dependency wiring, the first vertical slice, and ordering durable state before acknowledgment.
-
-**Capability boundary:** working happy path only; automatic failure recovery is incomplete. Temporary execution/finalization failure leaves a recoverable durable record rather than fabricating success.
-
-## M09 — Retry scheduling and dead-letter state
+## M10 — Workers, leases, heartbeats, and crash recovery
 
 **Depends on:** M07, M08.
 
-Add failure classification, atomic attempt/job failure transitions, persisted equal-jitter backoff, new scheduling generations, and terminal `dead` records. Implement `demo.flaky` using persisted attempt metadata. Bound result serialization, handle cooperative timeouts/panics, and use a fresh bounded finalization context.
+A `worker` package with `Pool{Queue, Concurrency, BatchSize, LeaseDuration, PollInterval, Handler}`. It claims in batches, runs handlers in goroutines bounded by `Concurrency`, and cancels a handler's context on lease loss or shutdown. Heartbeats extend the lease every lease/3, conditional on the token. A reaper, one at a time under `pg_try_advisory_lock`, closes expired attempts as `lease_expired` and retries or kills the job. Graceful shutdown drains and returns unfinished jobs to `queued`. Recovered panics count as retryable failures. Use `LISTEN/NOTIFY` on enqueue to wake idle workers, with polling as the fallback, switchable so M12 can compare the two. Add `cmd/worker`.
 
-**Exit check:** unit tests prove delay bounds; integration tests show a future retry cannot claim early, an old generation cannot claim a later retry, permanent failures stop immediately, and retryable failures stop at the configured total attempts. Restarting services preserves the chosen retry time. Failure commit rollback creates no partial retry/outbox.
+**Exit check:** a job whose lease is not renewed is recovered by the reaper. A heartbeat keeps a long job alive past its initial lease. Shutdown drains in-flight jobs and returns unclaimed ones. A panicking handler leads to a retry. A stale worker cannot overwrite a newer attempt. A lease that expires on the final attempt ends in `dead`. Killing a worker process after a claim recovers the job.
 
-**Learn:** retry storms, deterministic testing of randomness, transient versus permanent failures, and cooperative cancellation.
+**Learn:** leases, heartbeats, failure detection, goroutine ownership, and graceful shutdown.
 
-## M10 — Expired attempts and pending-entry recovery
+## M11 — Observability and CLI
 
-**Depends on:** M09.
+**Depends on:** M10.
 
-Add the shared expired-attempt transaction, a PostgreSQL expired-lease scan in the dispatcher process, and bounded `XAUTOCLAIM` scanning in workers. Keep the reclaim cursor, distinguish Redis idle time from lease validity, and leave busy/early deliveries pending.
+A `/metrics` endpoint: queue depth by state, jobs processed by outcome, enqueue-to-start and handler-duration histograms, and claim batch size. Decide between `client_golang` and a hand-written exposition format first. A `cmd/queueflow` CLI: `enqueue`, `stats`, `inspect <id>`, `retry <id>`, `cancel <id>`, `migrate`. Structured `log/slog` logs with job ID, attempt, and worker ID.
 
-**Exit check:** kill a worker after claim/before execution and during execution; a new attempt eventually runs or the job becomes dead. Kill on the final attempt and prove finalization without another claim. Race completion against recovery and prove one durable outcome. A stale worker cannot overwrite a newer attempt; reclaiming a still-valid lease does not execute a duplicate.
+**Exit check:** a flaky job can be traced through logs and attempt history, metrics reflect retries and outcomes, and metric labels stay bounded as job count grows.
 
-**Learn:** leases, failure detection, stale workers, pending-entry recovery, and fencing limitations.
+**Learn:** useful observability and metric cardinality.
 
-## M11 — Recovery after transport loss
-
-**Depends on:** M06, M10.
-
-Extend reconciliation to overdue queued jobs: retain/re-arm the current generation's outbox row, repair a missing row, and never advance generation for transport repair. Bound scans and publication rate; recreate a missing stream/group safely. Retain recovery rows rather than deleting published intent.
-
-**Exit check:** delete a published entry, including a pending one; separately remove the stream/group. Surviving unfinished jobs recover from PostgreSQL. Terminal handlers do not rerun, attempts stay bounded, future schedules are respected, and a slow backlog does not have its older valid messages invalidated. Concurrent publisher/reconciler tests preserve the unique dispatch row and eventually make progress.
-
-**Learn:** reconciliation, safety versus liveness, recovery sources, and why broker persistence is not the whole reliability story.
-
-**Capability boundary:** the core message-loss recovery design is now present; broad fault-tolerance claims still require M14's combined evidence.
-
-## M12 — Bounded concurrency and process lifecycle
+## M12 — Benchmark and chaos harness
 
 **Depends on:** M10, M11.
 
-Expand the single slot into a configurable bounded pool, use unique consumer identities, add graceful intake stop/drain/finalization, and implement reconnect/backoff behavior. Validate timing settings and configure container termination grace. Exercise horizontal scaling with the same handler catalog across workers.
+`cmd/bench` with `--jobs`, `--workers`, `--batch`, `--handler-ms`, `--notify`, and `--prefill`. Report throughput, enqueue-to-start p50/p95/p99, and claim-query p50/p99. After every run, check that every job ran exactly once unless a recorded crash explains it. Matrix: workers 1, 4, 16, 32 × batch 1, 10 × notify off/on, 3 runs each, reporting median and range. Run PostgreSQL in its own container with documented CPU limits.
 
-**Exit check:** several worker processes handle a shared queue without exceeding configured capacity or attempt limits. SIGTERM drains within bounds; SIGKILL recovers. An uncooperative test handler retains its slot until isolated process termination rather than causing unlimited replacements. Dependency outages do not leak goroutines or create busy loops.
+Chaos: enqueue 50,000 jobs whose handler sleeps 50–200 ms, run 4 worker processes, and `kill -9` a random worker every 5–10 seconds, restarting it. Assert that every job reaches `succeeded`, report how many ran more than once and that kills explain them all, and measure recovery time from kill to re-run. Repeat 10 times. Record results and the bottleneck analysis in `docs/benchmarks.md`.
 
-**Learn:** goroutine ownership, channels/semaphores, cancellation, backpressure, and graceful shutdown.
+**Exit check:** another developer can reproduce each result from the recorded command, SHA, hardware, and PostgreSQL setup.
 
-## M13 — Operational visibility
+**Learn:** load generation, latency distributions, fault injection, and evidence-backed claims.
 
-**Depends on:** M12; add basic structured logging earlier wherever needed.
+## M13 — Stretch
 
-Expose Prometheus metrics, per-role readiness, bounded structured diagnostics, queue/outbox age, attempt outcomes, and recovery counters. Document time/latency definitions, metric labels, storage growth, configuration, and local troubleshooting. Keep sensitive data out of logs and metrics.
-
-**Exit check:** a flaky job can be traced through logs and attempt history; metrics reflect retries, success/dead outcomes, and recovery. A Redis outage leaves API readiness true when PostgreSQL is usable, while worker/dispatcher readiness reflects the outage. Metric labels remain bounded as job count increases.
-
-**Learn:** liveness versus readiness, useful observability, and metric cardinality.
-
-## M14 — Reproducible local reliability release
-
-**Depends on:** M13.
-
-Consolidate the specification's failure matrix into an automated integration/process suite with isolated resources, failpoints, and bounded waits. Make a fresh checkout runnable through documented commands. Extend GitHub Actions to build images and run the service-backed suite; document guarantee limits and retained data.
-
-**Exit check:** baseline Go checks, race checks, migration checks, and the failure suite pass. A run of 1,000 accepted IDs with injected outages/crashes accounts for every job as terminal or explicitly recoverable, then demonstrates eventual terminal states after recovery under the bounded test workload. Preserve test commands/configuration/results with the release notes.
-
-**Learn:** fault injection, evidence-backed guarantees, reproducible operations, and the difference between process fault tolerance and infrastructure high availability.
-
-## M15 — Measured scaling
-
-**Depends on:** M14.
-
-Add a repeatable load driver and benchmark report comparing 1, 2, 4, and 8 worker processes with documented per-process and total concurrency. Use both short and slower handlers. Report throughput, p50/p95/p99 latency, failure rate, resource utilization, queue/outbox growth, workload size, environment, and software versions.
-
-**Exit check:** another developer can reproduce the experiment and distinguish measurement from a theoretical capacity estimate. Identify the observed bottleneck and justify any subsequent optimization with before/after measurements. Do not set an arbitrary jobs-per-second target in advance.
-
-**Learn:** load generation, saturation, latency distributions, capacity planning, and optimization based on evidence.
-
-## M16 — Go client and supported custom-handler example
-
-**Depends on:** M14; M15 is independent performance work.
-
-Add a small Go submission/polling client and an example worker with a custom registered handler using the documented metadata/idempotency contract. Keep the API/worker type catalog aligned. Add usage documentation and an example external-effect deduplication boundary.
-
-**Exit check:** a fresh-checkout walkthrough submits, executes, inspects, and retries a supported custom job; duplicate client submission references the same job. Documentation makes clear that handler code is trusted and retries can repeat external effects.
-
-**Learn:** stable public contracts, context-aware clients, extension boundaries, and practical developer experience.
-
-## Later decisions, outside the initial release
-
-Consider admission quotas and tested retention before sustained workloads; authentication/TLS and authorization before exposure outside the trusted environment; then optional heartbeat leases, cancellation, manual replay, multiple queues, SDK versioning, a Redis dead-letter projection, and cloud deployment. Each requires a separate small design with failure tests. PostgreSQL backups/replication, Redis failover, and service-level objectives belong to a deployment plan, not an implied property of Docker Compose.
-
-The next implementation session starts at **M03**: one store operation that atomically creates a job and its initial outbox row, with normalized fingerprints and conflict-safe idempotency.
+A design note comparing QueueFlow with River, Oban, and Sidekiq. A tested retention job that deletes old succeeded rows in batches. An `EXPLAIN ANALYZE` of the claim query at 1 million queued rows, saved to `docs/perf/`, showing that it uses the partial index.

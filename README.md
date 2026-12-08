@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/AnthonyChanng/queueflow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AnthonyChanng/queueflow/actions/workflows/ci.yml)
 
-QueueFlow is a Go project for learning how to build a fault-tolerant background job processing system with Redis Streams and PostgreSQL.
+QueueFlow is a Go project for learning how to build a durable, at-least-once background job queue on PostgreSQL.
 
 ## What works today
 
@@ -15,7 +15,7 @@ QueueFlow is a Go project for learning how to build a fault-tolerant background 
 | Migrations | A command that applies pending schema versions transactionally and serializes concurrent migration runners. |
 | Verification | Local and hosted Go checks plus real PostgreSQL tests for constraints, isolation, and rollback. |
 
-Job submission, HTTP endpoints, Redis delivery, and worker execution are still planned in later [milestones](docs/ROADMAP.md). Start with the [M02 walkthrough](docs/M02_WALKTHROUGH.md) to understand the current database implementation and its tradeoffs.
+Claiming, job submission, workers, and HTTP endpoints are still planned in later [milestones](docs/ROADMAP.md). Since 2026-12-08 the design is PostgreSQL-only: workers will claim jobs directly with `FOR UPDATE SKIP LOCKED`, with no Redis or outbox. Start with the [M02 walkthrough](docs/M02_WALKTHROUGH.md) to understand the current database implementation and its tradeoffs.
 
 ## Get the code
 
@@ -139,4 +139,4 @@ Errors wrap a named sentinel, so callers can use `errors.Is(err, jobs.ErrInvalid
 - [M02 walkthrough](docs/M02_WALKTHROUGH.md): how the database pieces fit together, with interview talking points.
 - [Contributor instructions](AGENTS.md): project conventions and testing expectations.
 
-Next is **M03: atomic submission and idempotency**. M02's constraints do not by themselves ensure every job has an outbox row; that requires the store transaction introduced in M03.
+Next is **M07: claim, complete, fail**. The PostgreSQL-only plan retired M03–M06; see the [roadmap](docs/ROADMAP.md).

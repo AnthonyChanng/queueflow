@@ -1,5 +1,7 @@
 # M02: understanding the database foundation
 
+> **Historical note (2026-12-08):** this walkthrough describes M02 as built. QueueFlow has since become PostgreSQL-only, with no Redis or outbox. Milestone M07 removes the `outbox` table in a new migration. The constraint, transaction, and isolation lessons still apply; the outbox examples describe the earlier design. See [PROJECT_SPEC.md](PROJECT_SPEC.md).
+
 M01 checked Go values. M02 adds a persistent PostgreSQL schema that rejects invalid rows and a repeatable way to install that schema. There is still no job submission operation, HTTP API, or executing worker.
 
 Read the files in this order:
