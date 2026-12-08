@@ -6,17 +6,18 @@ QueueFlow is a Go project for learning how to build a durable, at-least-once bac
 
 ## What works today
 
-**M00–M02, M07, and M08 are complete.** QueueFlow can accept jobs idempotently, hand them to competing claimers, and record each attempt's outcome:
+**M00–M02 and M07–M09 are complete.** QueueFlow can accept jobs over HTTP or from Go, hand them to competing claimers, and record each attempt's outcome:
 
 | Area | Available now |
 | --- | --- |
 | Store operations | [`Enqueue` and `EnqueueTx`](internal/store/enqueue.go) add jobs, alone or inside the caller's transaction. An optional idempotency key, unique per queue, makes retries safe: the same content returns the first job, and different content is a conflict. [`Claim`](internal/store/claim.go) takes a batch of due jobs from one queue with `FOR UPDATE SKIP LOCKED`, and writes the attempt rows in the same statement. [`Complete` and `Fail`](internal/store/finalize.go) record an outcome only for the current, unexpired lease. Retries are scheduled with full-jitter backoff. |
+| HTTP API | [`cmd/api`](cmd/api/main.go) handles submission with an `Idempotency-Key` header, job and attempt lookup, and health and readiness checks. It decodes requests strictly and maps errors to stable codes. See [Run the API](#run-the-api). |
 | PostgreSQL | A pinned Compose environment and persistent storage. The job and attempt tables have constraints, queues, priorities, and a claim index. Triggers reject illegal state transitions, even from raw SQL. |
 | Go policies | Job states, attempt limits, queue names, error classes, error-text limits, and [backoff](internal/jobs/backoff.go), with table-driven tests. |
 | Migrations | A command that applies pending schema versions transactionally and serializes concurrent migration runners. |
 | Verification | Local and hosted Go checks, and real PostgreSQL tests. These include 8 concurrent claimers over 10,000 jobs, lease checks, retry limits, rollback, and illegal transitions. |
 
-There is no HTTP API (M09) or worker process with heartbeats and lease recovery (M10) yet. Use the store from Go code; the tests show how. The design is PostgreSQL-only, with no Redis or outbox. [docs/results.md](docs/results.md) explains each milestone's design choices and alternatives, with interview questions.
+There is no worker process yet. Running jobs, heartbeats, and lease recovery are M10, so submitted jobs wait in `queued` until then. The design is PostgreSQL-only, with no Redis or outbox. [docs/results.md](docs/results.md) explains each milestone's design choices and alternatives, with interview questions.
 
 **Delivery semantics (the target for the full release):**
 - **At-least-once.** A job can run more than once if a worker dies or its lease expires mid-job, so handlers must be idempotent.
@@ -45,7 +46,7 @@ go test -race ./...
 go build ./...
 ```
 
-`gofmt -l .` should print nothing. Format any listed Go files and rerun the checks. `go build ./...` compiles all packages. The only command currently available is the database migration tool described below.
+`gofmt -l .` should print nothing. Format any listed Go files and rerun the checks. `go build ./...` compiles all packages, including the two commands: `cmd/migrate` and `cmd/api`.
 
 The baseline checks do not require a running database. M02 adds `pgx/v5` for PostgreSQL connections and Goose for migration version tracking and transaction handling; their versions are pinned in `go.mod` and checksums are recorded in `go.sum`. The module path is `github.com/anthonychanng/queueflow`; the repository need not be published to build locally.
 
@@ -86,6 +87,30 @@ docker compose exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c '\d j
 
 The current connection pool has at most four connections. Connection establishment is bounded to five seconds, statements to ten seconds, lock waits to five seconds, and idle transactions to fifteen seconds. A migration run has a thirty-second context, with a separate five-second cleanup deadline for releasing its advisory lock.
 
+## Run the API
+
+After [applying migrations](#start-postgresql-and-apply-migrations), with `.env` loaded:
+
+```sh
+go run ./cmd/api    # listens on 127.0.0.1:8080; set QUEUEFLOW_HTTP_ADDR to change it
+```
+
+In another terminal:
+
+```sh
+curl -i -X POST localhost:8080/v1/jobs -H 'Content-Type: application/json' -H 'Idempotency-Key: demo-1' \
+  -d '{"kind":"numbers.aggregate","payload":{"numbers":[1,2,3]}}'
+curl localhost:8080/v1/jobs/<job_id>
+curl localhost:8080/v1/jobs/<job_id>/attempts
+curl localhost:8080/readyz
+```
+
+- The first `POST` returns `202 Accepted` with the job ID, once the job has committed.
+- Repeating it with the same `Idempotency-Key` returns `200` and the same ID. Different content under the same key returns `409`.
+- Supported kinds are `numbers.aggregate`, `demo.flaky`, and `demo.sleep` ([catalog](internal/catalog/kinds.go)).
+- The full request and error contract is in the [spec](docs/PROJECT_SPEC.md#http-api-m09).
+- The API has no authentication yet, so keep it on loopback.
+
 ## Run PostgreSQL integration tests
 
 After loading `.env` and starting PostgreSQL:
@@ -113,6 +138,11 @@ M08's [enqueue_test.go](tests/integration/enqueue_test.go) adds:
 - concurrent identical submissions that create one job;
 - conflicts on reused keys, and per-queue key scope;
 - `EnqueueTx` commit and rollback together with the caller's own rows.
+
+M09's [api_test.go](tests/integration/api_test.go) adds HTTP tests:
+- `202` only after the commit, and a retry after a lost response;
+- every validation error;
+- lookups, `404`s, health, and readiness.
 
 ## Stop or reset local data
 
@@ -168,4 +198,4 @@ Errors wrap a named sentinel, so callers can use `errors.Is(err, jobs.ErrInvalid
 - [M02 walkthrough](docs/M02_WALKTHROUGH.md): how the database pieces fit together, with interview talking points. The outbox it describes was removed in M07.
 - [Contributor instructions](AGENTS.md): project conventions and testing expectations.
 
-Next is **M09: HTTP submission and query API**. The PostgreSQL-only plan retired M03–M06; see the [roadmap](docs/ROADMAP.md).
+Next is **M10: workers, leases, heartbeats, and crash recovery**. The PostgreSQL-only plan retired M03–M06; see the [roadmap](docs/ROADMAP.md).

@@ -2,13 +2,14 @@
 
 This roadmap implements [PROJECT_SPEC.md](PROJECT_SPEC.md) in small, independently verifiable steps. Follow [AGENTS.md](../AGENTS.md) for conventions. Complete only the scope requested for a session.
 
-Status: **M00–M02, M07, and M08 complete; M09 is next.** The repository contains:
+Status: **M00–M02 and M07–M09 complete; M10 is next.** The repository contains:
 - the Go policy package;
 - the PostgreSQL Compose environment, schema, and migration command;
 - the store's enqueue (with per-queue idempotency), claim, complete, and fail operations, with transition triggers;
+- the HTTP API (`cmd/api`) and the shared job catalog;
 - unit and integration tests, and CI workflows.
 
-Submission, workers, recovery, and the HTTP API are not implemented yet. A milestone is complete only after its exit checks pass; record the evidence when updating this file.
+Workers and lease recovery are not implemented yet. A milestone is complete only after its exit checks pass; record the evidence when updating this file.
 
 **Plan change, 2026-12-08.** QueueFlow became PostgreSQL-only: workers claim directly from PostgreSQL, with no Redis Streams, outbox, or dispatcher. The milestones now follow [QueueFlow_improvements.md](../QueueFlow_improvements.md) and keep its numbers. M03–M06 (outbox submission, HTTP API over Redis, Streams adapter, dispatcher) are retired. The HTTP API returns as M09. Every milestone ends with `go test -race ./...`, passing integration tests against real PostgreSQL, a commit, and an entry in [results.md](results.md) explaining what changed and why.
 
@@ -99,6 +100,17 @@ Add `cmd/api` with `net/http` handlers for submission, job lookup, and attempt l
 **Exit check:** HTTP integration tests verify `202` only after the job commits, `200` replay, `409` conflict, validation and size failures, and `404` lookup. A lost response can be retried with the same key without creating another job.
 
 **Learn:** HTTP semantics, `httptest`, and durable asynchronous acceptance.
+
+**Evidence (2026-12-08, commit `9558a6d`):** every check passed, with the integration suite run both with and without `-race`.
+- HTTP integration tests verify:
+  - `202` only after the commit (an insert failpoint gives `500` and no job);
+  - `200` with the same ID on a retry after a lost response;
+  - `409` on conflict;
+  - the `400`/`413`/`415`/`422` validation paths, with no write on rejection;
+  - `404` lookups, and readiness that tracks PostgreSQL and the schema version.
+- A smoke test of the real binary in a scratch schema covered submission, replay, reads, readiness, and a SIGTERM shutdown with exit status 0.
+
+[results.md](results.md#m09-http-submission-and-query-api-2026-12-08) has the details.
 
 ## M10 — Workers, leases, heartbeats, and crash recovery
 

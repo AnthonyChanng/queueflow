@@ -354,3 +354,124 @@ Every M07 command passed again at `3067ce7`, with the integration suite run both
    - Duplicate keys have no single meaning. The fingerprint and the handler might each read a
      different value.
    - Strictness here can only cause a visible conflict, never a silently wrong job.
+
+---
+
+## M09: HTTP submission and query API (2026-12-08)
+
+### Result
+
+- `cmd/api` serves `POST /v1/jobs`, `GET /v1/jobs/{id}`, `GET /v1/jobs/{id}/attempts`,
+  `/healthz`, and `/readyz`.
+- A submission gets `202` only after the job commits. A retry with the same `Idempotency-Key`
+  gets `200` and the same job ID. A reused key with different content gets `409`.
+- Every malformed or invalid request is rejected with a stable error code, and nothing is written.
+- Reads never return lease tokens, fingerprints, or payloads.
+
+### Setup
+
+Same machine, PostgreSQL 18.7 in Compose, and Go 1.27.4 as M07. Code at commit `9558a6d`, run
+2026-12-08 04:33 UTC.
+
+### Evidence
+
+- Every M07 command passed at `9558a6d`, with the integration suite run both with and without
+  `-race`.
+- `go test -v ./internal/... ./migrations/...` reports 133 passing tests and subtests. The new ones
+  cover the job catalog, envelope decoding, and the migration version helper.
+- The integration suite has 35 top-level tests, 5 of them new in
+  [`api_test.go`](../tests/integration/api_test.go).
+- **Commit before 202.** A failpoint trigger made the job insert fail. The response was `500`, no
+  job existed, and the database error text did not appear in the response. A retry with the same
+  key, after the failpoint was removed, got `202`.
+- **Smoke test of the real binary.** It ran in a scratch schema that was then dropped.
+  - `go build ./cmd/api`, then the scratch schema was migrated.
+  - A submission got `202` with `Location`. The replay got `200` with the same job ID.
+  - The job and attempts reads returned UTC timestamps, and `/readyz` returned `200`.
+  - SIGTERM gave exit status 0 after the log line `shutting down`.
+
+### What changed and why
+
+**Problem.** The store can be used only from Go code in the same repository. A producer in another
+language, or a person with `curl`, needs a network interface. Over HTTP it also needs a clear
+answer to "did my job get accepted?" when a response can be lost.
+
+**What was added.**
+- [`internal/api`](../internal/api): handlers, and strict decoding in
+  [`decode.go`](../internal/api/decode.go).
+- [`cmd/api`](../cmd/api/main.go): the server process.
+- [`internal/catalog`](../internal/catalog): the supported job kinds and their payload shapes.
+- `Store.GetJob` and `Store.ListAttempts`: [`read.go`](../internal/store/read.go).
+- `migrations.CheckCurrent`, which readiness uses.
+
+**Decisions and alternatives.**
+
+- **`202 Accepted`, sent only after the commit.** The job runs later, so `201 Created` with a result
+  would promise too much. Sending `202` before the commit would mean a crash could lose a job the
+  client believes was accepted. When the database fails, the response is a `500` that says the
+  outcome is unknown and asks for a retry with the same key. That is the honest answer when a
+  commit's result is ambiguous, and it is safe because of M08's idempotency.
+
+- **The shape of the body is checked before its meaning.**
+  - `400` means the request is malformed: invalid JSON, duplicate or unknown fields, a `null`, or a
+    wrong type.
+  - `422` means it is well formed but unacceptable: an unknown kind, an out-of-range option, or a
+    payload that doesn't match its kind.
+  - A client can then tell "my code builds requests wrong" from "this value is not allowed".
+  - Explicit `null` is rejected rather than defaulted. `"max_attempts": null` is likely a bug in
+    the client, and guessing would hide it.
+
+- **A shared job catalog.** The API accepts a job only if its kind is registered and its payload
+  has the expected shape. Otherwise a bad payload would be accepted, then fail on a worker as a
+  permanent error. Rejecting it at the door gives the client an immediate `422`. The workers in M10
+  use the same catalog, so the API and the workers cannot disagree about which kinds exist.
+
+- **`/healthz` versus `/readyz`.**
+  - Liveness does not touch the database. If it did, a PostgreSQL outage would make the
+    orchestrator restart every API process, which fixes nothing and adds load.
+  - Readiness checks PostgreSQL and the schema version, so an instance is taken out of rotation
+    while it cannot do useful work.
+  - The schema check accepts a database that is newer than the binary, so a rolling deploy can
+    migrate first.
+
+- **Lease tokens are never exposed.** A token is the authority to finish an attempt. Returning it
+  from a read endpoint would let any reader complete or fail someone else's job.
+
+- **The standard library only.** Go 1.22's `ServeMux` route patterns (`GET /v1/jobs/{id}`), `mime`,
+  `http.MaxBytesReader`, and `log/slog` cover the needs. No router or framework dependency was
+  added.
+
+**Failure modes handled**
+
+| Situation | What happens | Shown by |
+| --- | --- | --- |
+| The database fails during a submission | `500` "outcome unknown, retry with the same key"; no job | `TestSubmitAcceptsOnlyAfterCommit` |
+| The client never receives the `202` | A retry with the same key returns `200` and the same ID | `TestSubmitRetryAfterLostResponse` |
+| A malformed, oversized, or ambiguous body | `400`, `413`, or `415`, with nothing written | `TestSubmitRejectsInvalidRequestsWithoutWriting` |
+| An unknown kind or a bad payload shape | `422` before any write | the same test |
+| A database outage | `/readyz` returns `503` while `/healthz` stays `200` | `TestHealthAndReadiness` |
+| A binary newer than the schema | `/readyz` returns `503` until migrations run | `TestHealthAndReadiness` |
+
+**Limits.**
+- No authentication, TLS, or rate limiting yet. The server listens on loopback by default, and the
+  spec lists these as required before any exposure.
+- Unknown routes, and wrong methods on known routes, get Go's plain-text `404` and `405` rather
+  than the JSON error shape.
+
+**Interview questions you should be able to answer**
+
+1. *Why return `202` rather than `201`, and why only after the commit?*
+   - `202` says "accepted for processing" without promising a result. The job runs later.
+   - Responding before the commit would let a crash lose a job the client was told about.
+   - Responding after it means every `202` is durable. A lost `202` is handled by retrying with the
+     same idempotency key.
+2. *Your API returned `500` for a submission. Does the job exist?*
+   - Maybe. The commit may have succeeded before the failure.
+   - The client must retry with the same `Idempotency-Key`. If the job exists, the retry returns
+     `200` with its ID. Otherwise the retry creates it.
+   - That is why the error message says to retry with the same key, not a new one.
+3. *Why doesn't `/healthz` check the database?*
+   - Liveness answers "should this process be restarted?" A database outage is not fixed by
+     restarting the API, and a restart storm adds load just as the database recovers.
+   - Readiness answers "should this instance get traffic?" That one checks PostgreSQL and the
+     schema version.
