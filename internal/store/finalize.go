@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/anthonychanng/queueflow/internal/jobs"
 	"github.com/jackc/pgx/v5"
@@ -101,6 +102,16 @@ func (s *Store) Complete(ctx context.Context, lease Lease, result json.RawMessag
 // last allowed attempt, makes it dead. Fail returns the job's new status, or
 // ErrLeaseLost, changing nothing, if the lease is no longer current and unexpired.
 func (s *Store) Fail(ctx context.Context, lease Lease, failure Failure) (jobs.Status, error) {
+	status, err := s.fail(ctx, lease, failure, s.backoff.Delay)
+	if err != nil {
+		return "", fmt.Errorf("fail job %s: %w", lease.JobID, err)
+	}
+	return status, nil
+}
+
+// fail records a failed attempt and requeues the job after delay(attempts), or
+// makes it dead.
+func (s *Store) fail(ctx context.Context, lease Lease, failure Failure, delay func(attempts int) time.Duration) (jobs.Status, error) {
 	if err := failure.Class.Validate(); err != nil {
 		return "", err
 	}
@@ -123,8 +134,7 @@ func (s *Store) Fail(ctx context.Context, lease Lease, failure Failure) (jobs.St
 		} else {
 			next = jobs.StatusQueued
 			// PostgreSQL timestamps have microsecond resolution.
-			delay := s.backoff.Delay(attempt).Microseconds()
-			err = updateJob(ctx, tx, retryJobSQL, lease, lastError, delay)
+			err = updateJob(ctx, tx, retryJobSQL, lease, lastError, delay(attempt).Microseconds())
 		}
 		if err != nil {
 			return err
@@ -132,7 +142,7 @@ func (s *Store) Fail(ctx context.Context, lease Lease, failure Failure) (jobs.St
 		return finishAttempt(ctx, tx, lease, attempt, "failed", failure)
 	})
 	if err != nil {
-		return "", fmt.Errorf("fail job %s: %w", lease.JobID, err)
+		return "", err
 	}
 	return next, nil
 }

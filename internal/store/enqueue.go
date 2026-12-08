@@ -40,6 +40,15 @@ VALUES (gen_random_uuid(), $1, $2, $3::json, $4, coalesce($5::timestamptz, clock
 ON CONFLICT (queue, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
 RETURNING id::text`
 
+// insertNotifySQL also notifies listeners, in the same statement and so in the
+// same transaction. PostgreSQL delivers the notification only if the insert
+// commits, and only after it commits, so a woken worker can see the job. A
+// conflict inserts no row, so it sends nothing.
+const insertNotifySQL = `
+WITH inserted AS (` + insertJobSQL + `
+)
+SELECT id, pg_notify('` + NotifyChannel + `', $1) FROM inserted`
+
 const findKeySQL = `
 SELECT id::text, request_fingerprint, fingerprint_version
 FROM jobs
@@ -55,7 +64,7 @@ func (s *Store) Enqueue(ctx context.Context, sub jobs.Submission) (Enqueued, err
 	}
 	// Each statement commits on its own. The lookup after a conflict runs in a new
 	// statement, so under READ COMMITTED it sees the row that caused the conflict.
-	return enqueue(ctx, s.pool, n)
+	return s.enqueue(ctx, s.pool, n)
 }
 
 // EnqueueTx adds a job inside the caller's transaction, so the job commits or rolls
@@ -68,13 +77,18 @@ func (s *Store) EnqueueTx(ctx context.Context, tx pgx.Tx, sub jobs.Submission) (
 	if err != nil {
 		return Enqueued{}, err
 	}
-	return enqueue(ctx, tx, n)
+	return s.enqueue(ctx, tx, n)
 }
 
-func enqueue(ctx context.Context, db queryRower, n jobs.Normalized) (Enqueued, error) {
-	var id string
-	err := db.QueryRow(ctx, insertJobSQL, n.Queue, n.Kind, string(n.Payload), n.Priority, n.RunAt,
-		n.MaxAttempts, n.IdempotencyKey, n.Fingerprint[:], jobs.FingerprintVersion).Scan(&id)
+func (s *Store) enqueue(ctx context.Context, db queryRower, n jobs.Normalized) (Enqueued, error) {
+	sql, dest := insertJobSQL, []any{new(string)}
+	if s.notify {
+		// pg_notify returns void; a nil destination skips that column.
+		sql, dest = insertNotifySQL, append(dest, nil)
+	}
+	err := db.QueryRow(ctx, sql, n.Queue, n.Kind, string(n.Payload), n.Priority, n.RunAt,
+		n.MaxAttempts, n.IdempotencyKey, n.Fingerprint[:], jobs.FingerprintVersion).Scan(dest...)
+	id := *dest[0].(*string)
 	if err == nil {
 		return Enqueued{JobID: id}, nil
 	}

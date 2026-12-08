@@ -11,9 +11,22 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// DefaultMaxConns is the pool size Open uses.
+const DefaultMaxConns = 4
+
 // Open validates the connection configuration and verifies connectivity. The caller
 // owns the pool and must close it after all database work has finished.
 func Open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
+	return OpenSized(ctx, databaseURL, DefaultMaxConns)
+}
+
+// OpenSized is Open with a pool of at most maxConns connections. A worker needs one
+// per concurrent handler, for heartbeats and finalization, plus its claimer,
+// listener, and recovery loop.
+func OpenSized(ctx context.Context, databaseURL string, maxConns int32) (*pgxpool.Pool, error) {
+	if maxConns < 1 {
+		return nil, fmt.Errorf("pool size must be at least 1 (got %d)", maxConns)
+	}
 	if strings.TrimSpace(databaseURL) == "" {
 		return nil, errors.New("DATABASE_URL is required")
 	}
@@ -22,7 +35,7 @@ func Open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 		// A malformed URL can defeat the driver's best-effort password redaction.
 		return nil, errors.New("DATABASE_URL is not a valid PostgreSQL connection string")
 	}
-	config.MaxConns = 4
+	config.MaxConns = maxConns
 	config.MinConns = 0
 	config.ConnConfig.ConnectTimeout = 5 * time.Second
 	config.ConnConfig.RuntimeParams["timezone"] = "UTC"

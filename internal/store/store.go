@@ -29,17 +29,33 @@ type Lease struct {
 type Store struct {
 	pool    *pgxpool.Pool
 	backoff jobs.Backoff
+	notify  bool
+}
+
+// Option configures a Store.
+type Option func(*Store)
+
+// WithNotify makes every new job send a PostgreSQL notification on NotifyChannel,
+// with the job's queue as the payload, when its insert commits. Workers that
+// listen claim it at once instead of at their next poll. Notifications are only a
+// hint: a worker that misses one still finds the job by polling.
+func WithNotify() Option {
+	return func(s *Store) { s.notify = true }
 }
 
 // New returns a Store that schedules retries with backoff. The caller owns pool.
-func New(pool *pgxpool.Pool, backoff jobs.Backoff) (*Store, error) {
+func New(pool *pgxpool.Pool, backoff jobs.Backoff, opts ...Option) (*Store, error) {
 	if pool == nil {
 		return nil, errors.New("store: nil pool")
 	}
 	if err := backoff.Validate(); err != nil {
 		return nil, err
 	}
-	return &Store{pool: pool, backoff: backoff}, nil
+	s := &Store{pool: pool, backoff: backoff}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s, nil
 }
 
 // inTx runs fn in a transaction and commits if it returns nil. A commit error can

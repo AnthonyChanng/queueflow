@@ -23,6 +23,8 @@ type Kind struct {
 	// Validate checks the payload's shape at submission time. A failure wraps
 	// jobs.ErrInvalidPayload.
 	Validate func(payload json.RawMessage) error
+	// Handle runs one attempt.
+	Handle jobs.Handler
 }
 
 // Catalog is an immutable set of kinds, safe for concurrent use.
@@ -35,7 +37,7 @@ type Catalog struct {
 func New(kinds ...Kind) Catalog {
 	c := Catalog{kinds: make(map[string]Kind, len(kinds))}
 	for _, k := range kinds {
-		if k.Name == "" || k.Validate == nil {
+		if k.Name == "" || k.Validate == nil || k.Handle == nil {
 			panic(fmt.Sprintf("catalog: kind %q is incomplete", k.Name))
 		}
 		if _, dup := c.kinds[k.Name]; dup {

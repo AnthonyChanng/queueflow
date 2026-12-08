@@ -23,9 +23,9 @@ const testWorker = "test-worker"
 // without waiting.
 var immediateRetry = jobs.Backoff{Base: time.Second, Cap: time.Minute, Random: func() float64 { return 0 }}
 
-func newStore(t *testing.T, pool *pgxpool.Pool, backoff jobs.Backoff) *store.Store {
+func newStore(t *testing.T, pool *pgxpool.Pool, backoff jobs.Backoff, opts ...store.Option) *store.Store {
 	t.Helper()
-	s, err := store.New(pool, backoff)
+	s, err := store.New(pool, backoff, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}

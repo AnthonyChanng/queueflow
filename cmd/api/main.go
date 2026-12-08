@@ -1,5 +1,6 @@
-// Command api serves QueueFlow's HTTP API. It reads DATABASE_URL and
-// QUEUEFLOW_HTTP_ADDR (default 127.0.0.1:8080) and stops gracefully on SIGINT
+// Command api serves QueueFlow's HTTP API. It reads DATABASE_URL,
+// QUEUEFLOW_HTTP_ADDR (default 127.0.0.1:8080), and QUEUEFLOW_NOTIFY (default
+// true: each new job notifies listening workers). It stops gracefully on SIGINT
 // or SIGTERM.
 package main
 
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -37,13 +39,21 @@ func run() error {
 	if addr == "" {
 		addr = "127.0.0.1:8080"
 	}
+	var opts []store.Option
+	if v := os.Getenv("QUEUEFLOW_NOTIFY"); v == "" {
+		opts = append(opts, store.WithNotify())
+	} else if notify, err := strconv.ParseBool(v); err != nil {
+		return fmt.Errorf("QUEUEFLOW_NOTIFY=%q: %w", v, err)
+	} else if notify {
+		opts = append(opts, store.WithNotify())
+	}
 
 	pool, err := store.Open(ctx, os.Getenv("DATABASE_URL"))
 	if err != nil {
 		return err
 	}
 	defer pool.Close()
-	s, err := store.New(pool, jobs.DefaultBackoff())
+	s, err := store.New(pool, jobs.DefaultBackoff(), opts...)
 	if err != nil {
 		return err
 	}
