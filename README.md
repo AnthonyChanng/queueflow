@@ -6,16 +6,22 @@ QueueFlow is a Go project for learning how to build a durable, at-least-once bac
 
 ## What works today
 
-**M00–M02 are complete.** The current implementation provides the foundation for storing jobs:
+**M00–M02 and M07 are complete.** QueueFlow can store jobs, hand them to competing claimers, and record each attempt's outcome:
 
 | Area | Available now |
 | --- | --- |
-| Go policies | Job-status validation and attempt-limit defaults/bounds, with unit tests. |
-| PostgreSQL | A pinned Compose environment, persistent storage, and constrained job, attempt, and outbox tables. |
+| Store operations | [`Claim`](internal/store/claim.go) takes a batch of due jobs from one queue with `FOR UPDATE SKIP LOCKED`, and writes the attempt rows in the same statement. [`Complete` and `Fail`](internal/store/finalize.go) record an outcome only for the current, unexpired lease. Retries are scheduled with full-jitter backoff. |
+| PostgreSQL | A pinned Compose environment and persistent storage. The job and attempt tables have constraints, queues, priorities, and a claim index. Triggers reject illegal state transitions, even from raw SQL. |
+| Go policies | Job states, attempt limits, queue names, error classes, error-text limits, and [backoff](internal/jobs/backoff.go), with table-driven tests. |
 | Migrations | A command that applies pending schema versions transactionally and serializes concurrent migration runners. |
-| Verification | Local and hosted Go checks plus real PostgreSQL tests for constraints, isolation, and rollback. |
+| Verification | Local and hosted Go checks, and real PostgreSQL tests. These include 8 concurrent claimers over 10,000 jobs, lease checks, retry limits, rollback, and illegal transitions. |
 
-Claiming, job submission, workers, and HTTP endpoints are still planned in later [milestones](docs/ROADMAP.md). Since 2026-12-08 the design is PostgreSQL-only: workers will claim jobs directly with `FOR UPDATE SKIP LOCKED`, with no Redis or outbox. Start with the [M02 walkthrough](docs/M02_WALKTHROUGH.md) to understand the current database implementation and its tradeoffs.
+There is no enqueue API (M08), HTTP API (M09), or worker process with heartbeats and lease recovery (M10) yet. Tests insert jobs with SQL and call the store directly. The design is PostgreSQL-only, with no Redis or outbox. [docs/results.md](docs/results.md) explains each milestone's design choices and alternatives, with interview questions.
+
+**Delivery semantics (the target for the full release):**
+- **At-least-once.** A job can run more than once if a worker dies or its lease expires mid-job, so handlers must be idempotent.
+- **Ordering** is best effort by `priority DESC, next_run_at, id`. There is no strict FIFO under concurrency.
+- **States:** jobs go `queued → running → succeeded`, `running → queued` (retry), `running → dead`, and `queued → cancelled`. `succeeded`, `dead`, and `cancelled` are final.
 
 ## Get the code
 
@@ -65,7 +71,7 @@ go run ./cmd/migrate
 go run ./cmd/migrate
 ```
 
-The first run reports one applied migration; the second reports zero. Compose reads `.env` itself, while the `set -a` / source commands export those variables for Go. The Go command does not load `.env` automatically.
+On an empty database the first run reports two applied migrations, and the second reports zero. A database created during M02 has version 1 already, so its first run reports one. Compose reads `.env` itself, while the `set -a` / source commands export those variables for Go. The Go command does not load `.env` automatically.
 
 PostgreSQL listens on `127.0.0.1:5433` by default so host-side Go commands can reach it. Change `POSTGRES_PORT` in `.env` if that port is occupied. The database is not published on other network interfaces. Data lives in the Compose project's `postgres_data` volume, mounted at `/var/lib/postgresql` for the PostgreSQL 18 image.
 
@@ -76,7 +82,7 @@ docker compose exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c '\dt'
 docker compose exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c '\d jobs'
 ```
 
-`jobs`, `job_attempts`, and `outbox` hold application data; `goose_db_version` records applied migrations. Migrations are embedded in the Go command, run in version order, and use a database advisory lock to serialize competing commands. Each SQL migration and its version record commit together. Add a new numbered SQL file for later changes; never edit an applied migration. Goose tracks versions, not file-content checksums. This command only migrates forward.
+`jobs` and `job_attempts` hold application data; `goose_db_version` records applied migrations. Migration 00002 removed the M02 `outbox` table. Migrations are embedded in the Go command, run in version order, and use a database advisory lock to serialize competing commands. Each SQL migration and its version record commit together. Add a new numbered SQL file for later changes; never edit an applied migration. Goose tracks versions, not file-content checksums. This command only migrates forward.
 
 The current connection pool has at most four connections. Connection establishment is bounded to five seconds, statements to ten seconds, lock waits to five seconds, and idle transactions to fifteen seconds. A migration run has a thirty-second context, with a separate five-second cleanup deadline for releasing its advisory lock.
 
@@ -91,7 +97,17 @@ go test -tags=integration -count=1 -timeout=2m ./tests/integration/...
 go test -race -tags=integration -count=1 -timeout=2m ./tests/integration/...
 ```
 
-Tests create uniquely named schemas, set their connection search path to that schema, and remove only those schemas afterward. The database role must be able to create schemas and tables. Missing configuration or an unavailable database fails the suite; tests do not silently skip service coverage. Tests cover migration application/reruns/concurrency, failed migration rollback, schema isolation, state/count/lease constraints, uniqueness, foreign keys, and transaction rollback. They use real PostgreSQL; no Redis is needed yet.
+Tests create uniquely named schemas, set their connection search path to that schema, and remove only those schemas afterward. The database role must be able to create schemas and tables. Missing configuration or an unavailable database fails the suite; tests do not silently skip service coverage. The M02 tests cover:
+- migration application, reruns, and concurrency, and failed-migration rollback;
+- schema isolation;
+- state, count, and lease constraints, uniqueness, foreign keys, and transaction rollback.
+
+M07's [claim_test.go](tests/integration/claim_test.go) adds:
+- concurrent claiming of 10,000 jobs, with due times, attempt limits, priority, and queue isolation;
+- rejection of wrong, stale, and expired leases;
+- retry to dead, and permanent failure;
+- persisted backoff and error-text limits;
+- rollback when finalization fails, and illegal transitions in raw SQL.
 
 ## Stop or reset local data
 
@@ -111,9 +127,14 @@ go run ./cmd/migrate
 
 Use this reset only for disposable development data. Integration tests clean up their own schemas and do not require a volume reset.
 
-## Read the first package
+## Read the code
 
-Start with [status.go](internal/jobs/status.go), then [options.go](internal/jobs/options.go), and finally their tests. Run the tests with names and examples visible:
+Read the code in this order:
+1. [internal/jobs](internal/jobs) for the policies. Start with [status.go](internal/jobs/status.go) and [options.go](internal/jobs/options.go).
+2. [claim.go](internal/store/claim.go) and [finalize.go](internal/store/finalize.go) for the SQL.
+3. [00002_postgres_only_claims.sql](migrations/00002_postgres_only_claims.sql) for the schema changes and triggers.
+
+The comments explain the locking and ordering decisions. Run the policy tests with names and examples visible:
 
 ```sh
 go test -v ./internal/jobs
@@ -121,22 +142,25 @@ go test -v ./internal/jobs
 
 | Rule | Behavior |
 | --- | --- |
-| Job state | Only `queued`, `running`, `succeeded`, and `dead` are valid. The zero value and unknown strings fail validation. |
+| Job state | Only `queued`, `running`, `succeeded`, `dead`, and `cancelled` are valid. The zero value and unknown strings fail validation. |
 | Omitted `max_attempts` | `ResolveMaxAttempts(nil)` returns 3. |
 | Explicit `max_attempts` | A pointer to an integer from 1 through 10 returns that value. The first execution counts toward this limit. |
 | Invalid `max_attempts` | Explicit zero, negative values, and values above 10 return an error. |
+| Retry delay | `Backoff.Delay(attempts)` is a random fraction of `min(cap, base × 2^attempts)`. The defaults are a 1 s base and a 10 min cap. |
+| Failure class | `retryable` retries until `max_attempts` is used up; `permanent` ends the job at once. |
 
 The pointer makes omission distinct from zero. A plain `int` has a zero value of `0`, which alone cannot say whether a caller omitted a setting or supplied an invalid zero. The resolver returns an ordinary integer after applying the rule, ready for future persistence.
 
 Errors wrap a named sentinel, so callers can use `errors.Is(err, jobs.ErrInvalidMaxAttempts)` instead of matching error text. The table-driven tests describe boundary cases independently of the constants in the implementation, and the example is executable documentation.
 
-`Status.Validate` checks membership in the set of states; it does not authorize state transitions. Transactional transition rules arrive with persistence. These functions work with typed Go inputs; strict JSON decoding, including rejecting explicit `null` and invalid field types, belongs to the API milestone.
+`Status.Validate` checks membership in the set of states; it does not authorize state transitions. Database triggers enforce transitions (migration 00002). These functions work with typed Go inputs; strict JSON decoding, including rejecting explicit `null` and invalid field types, belongs to the API milestone.
 
 ## Project documents
 
 - [Project specification](docs/PROJECT_SPEC.md): architecture, lifecycle, and reliability contract.
 - [Roadmap](docs/ROADMAP.md): small milestones with testable exit criteria.
-- [M02 walkthrough](docs/M02_WALKTHROUGH.md): how the database pieces fit together, with interview talking points.
+- [Results log](docs/results.md): evidence for each milestone, its design choices and alternatives, and interview questions.
+- [M02 walkthrough](docs/M02_WALKTHROUGH.md): how the database pieces fit together, with interview talking points. The outbox it describes was removed in M07.
 - [Contributor instructions](AGENTS.md): project conventions and testing expectations.
 
-Next is **M07: claim, complete, fail**. The PostgreSQL-only plan retired M03–M06; see the [roadmap](docs/ROADMAP.md).
+Next is **M08: enqueue with idempotency**. The PostgreSQL-only plan retired M03–M06; see the [roadmap](docs/ROADMAP.md).

@@ -2,7 +2,13 @@
 
 This roadmap implements [PROJECT_SPEC.md](PROJECT_SPEC.md) in small, independently verifiable steps. Follow [AGENTS.md](../AGENTS.md) for conventions. Complete only the scope requested for a session.
 
-Status: **M00–M02 complete; M07 is next.** The repository contains the Go policy package, PostgreSQL Compose environment, schema, migration command, unit/integration tests, and CI workflows. Claiming, submission, workers, and the HTTP API are not implemented yet. A milestone is complete only after its exit checks pass; record the evidence when updating this file.
+Status: **M00–M02 and M07 complete; M08 is next.** The repository contains:
+- the Go policy package;
+- the PostgreSQL Compose environment, schema, and migration command;
+- the store's claim, complete, and fail operations, with transition triggers;
+- unit and integration tests, and CI workflows.
+
+Submission, workers, recovery, and the HTTP API are not implemented yet. A milestone is complete only after its exit checks pass; record the evidence when updating this file.
 
 **Plan change, 2026-12-08.** QueueFlow became PostgreSQL-only: workers claim directly from PostgreSQL, with no Redis Streams, outbox, or dispatcher. The milestones now follow [QueueFlow_improvements.md](../QueueFlow_improvements.md) and keep its numbers. M03–M06 (outbox submission, HTTP API over Redis, Streams adapter, dispatcher) are retired. The HTTP API returns as M09. Every milestone ends with `go test -race ./...`, passing integration tests against real PostgreSQL, a commit, and an entry in [results.md](results.md) explaining what changed and why.
 
@@ -55,6 +61,15 @@ Add a migration with `queue`, `priority`, and the `cancelled` state; replace the
 **Exit check:** 8 concurrent claimers over 10,000 jobs claim each exactly once, with one attempt row per claim. Delayed jobs are not claimed early, and priority and queue are honored. Wrong or expired lease tokens get `ErrLeaseLost` and change nothing. Retryable failures stop at `max_attempts`, and a permanent failure kills the job at once. A forced finalization failure rolls back both rows. Illegal transitions fail even as raw SQL. Backoff bounds are unit-tested.
 
 **Learn:** `SKIP LOCKED`, data-modifying CTEs, conditional updates, leases versus worker identity, and database-enforced state machines.
+
+**Evidence (2026-12-08, commit `4cb14af`):** every exit check passed against PostgreSQL 18.7 in Compose, on macOS arm64 with Go 1.27.4.
+- `gofmt -l .` printed nothing. `go vet` (with and without the integration tag), `go test ./...`, `go test -race ./...`, and `go build ./...` passed.
+- The integration suite passed with and without `-race`: 24 top-level tests, 12 of them new.
+- 8 concurrent claimers over 10,000 jobs claimed each job exactly once, with one matching attempt row per claim.
+- Hand-injected bugs showed the tests are sensitive. Removing `FOR UPDATE SKIP LOCKED` produced duplicate claims. Removing the expiry check let an expired lease complete. Both made the tests fail.
+- A scratch-schema check upgraded a populated M02 database to migration 00002 and kept every row valid.
+
+[results.md](results.md#m07-claim-complete-fail-2026-12-08) has the details, design choices, and interview questions.
 
 ## M08 — Enqueue with idempotency
 
