@@ -1,6 +1,6 @@
 # QueueFlow project specification
 
-Status: M00–M02, M07, and M08 are implemented. The Go policy package, the PostgreSQL schema and migrations, and the store's enqueue, claim, complete, and fail operations pass unit and real-PostgreSQL integration tests. The HTTP API (M09) and workers, heartbeats, and recovery (M10) are not implemented yet. This document describes the intended system, not guarantees already demonstrated. See [ROADMAP.md](ROADMAP.md) for delivery and verification gates and [AGENTS.md](../AGENTS.md) for development conventions.
+Status: M00–M02 and M07–M09 are implemented. The Go policy package, the PostgreSQL schema and migrations, the store's enqueue, claim, complete, and fail operations, and the HTTP API pass unit and real-PostgreSQL integration tests. Workers, heartbeats, and recovery (M10) are not implemented yet. This document describes the intended system, not guarantees already demonstrated. See [ROADMAP.md](ROADMAP.md) for delivery and verification gates and [AGENTS.md](../AGENTS.md) for development conventions.
 
 **Design change, 2026-12-08:** QueueFlow is now PostgreSQL-only. The earlier design delivered jobs through Redis Streams, with a transactional outbox and a dispatcher. Workers now claim jobs directly from PostgreSQL with `FOR UPDATE SKIP LOCKED`. One authoritative store removes the dual-write and transport-loss problems the outbox and reconciler existed to solve. The trade-off is that PostgreSQL carries all queue traffic, and that cost must be measured (M12). The lease, attempt, and conditional-finalization rules below are unchanged from the earlier design.
 
@@ -105,14 +105,37 @@ A handler must propagate its context to I/O and check cancellation in CPU loops.
 
 ### HTTP API (M09)
 
+`cmd/api` serves these endpoints. It listens on `QUEUEFLOW_HTTP_ADDR`, default `127.0.0.1:8080`.
+
 | Endpoint | Contract |
 | --- | --- |
-| `POST /v1/jobs` | `202 Accepted` with job ID and status only after the job commits. A matching idempotent replay returns `200 OK` with the existing job. |
-| `GET /v1/jobs/{id}` | State, attempt count and limit, timestamps, next eligible time, result when successful, sanitized last error. Unknown ID: `404`. |
-| `GET /v1/jobs/{id}/attempts` | Attempts in order. At most ten, so no pagination. Unknown job: `404`. |
-| `GET /healthz`, `GET /readyz` | Liveness, and readiness with a bounded PostgreSQL and schema check. |
+| `POST /v1/jobs` | Body: `{"kind", "payload", "queue"?, "priority"?, "run_at"?, "max_attempts"?}`, plus an optional `Idempotency-Key` header. Returns `202 Accepted` with `{"job_id", "status"}` and a `Location` header, only after the job commits. A matching idempotent replay returns `200 OK` with the job's current status. |
+| `GET /v1/jobs/{id}` | Queue, kind, state, priority, attempt count and limit, next run time, created, updated and finished times, the result when successful, and the last error. Unknown or malformed ID: `404`. |
+| `GET /v1/jobs/{id}/attempts` | Attempts in order, with status, worker ID, error class, code and summary, and times. There are at most ten, so no pagination. Unknown job: `404`. |
+| `GET /healthz` | `200` while the process serves. It does not check PostgreSQL, because a database outage should take an instance out of rotation, not restart it. |
+| `GET /readyz` | `200` when PostgreSQL answers within 2 seconds and has every migration the binary embeds; otherwise `503`. |
 
-Require JSON and reject unknown fields, duplicate keys, trailing content, and wrong types. Errors: `400` malformed, `413` oversized, `415` unsupported content type, `422` unsupported kind or invalid options, `409` idempotency conflict. Use a consistent JSON error shape and UTC RFC 3339 timestamps. A lost response may still mean the job exists, so clients retry with the same idempotency key, not a fresh one.
+**Request rules:**
+- `Content-Type` must be `application/json`, or the response is `415`.
+- The body is at most 72 KiB (a 64 KiB payload plus the other fields), or the response is `413`.
+- The body must be one JSON object with no duplicate keys at any depth, no unknown fields, and no trailing content. An explicit `null` is rejected rather than treated as omitted. Types must be exact: a priority of `"1"` and a `max_attempts` of `2.5` are both rejected.
+- The payload must match its kind in the [job catalog](../internal/catalog).
+- `kind` names the handler. The Redis-era draft called it `type`.
+
+**Error codes:**
+- `400`: a malformed body.
+- `413`: the body or the payload is too large.
+- `415`: the wrong content type.
+- `422`: an unsupported kind, an invalid payload for the kind, an invalid option, or an invalid idempotency key.
+- `409`: an idempotency conflict.
+- `500`: the outcome is unknown; retry with the same key.
+
+**Responses:**
+- Errors are `{"error": {"code", "message"}}` with a stable code. The cause is logged, never returned.
+- Timestamps are UTC RFC 3339.
+- Lease tokens, fingerprints, and payloads are never returned: a lease token authorizes finalization.
+
+A lost response, or a `500`, may still mean the job exists, so clients retry with the same idempotency key, not a fresh one.
 
 ## 5. Durable state and invariants
 

@@ -7,8 +7,12 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"io/fs"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
@@ -50,6 +54,52 @@ func Up(ctx context.Context, pool *pgxpool.Pool) (applied int, retErr error) {
 		return len(results), fmt.Errorf("apply migrations: %w", err)
 	}
 	return len(results), nil
+}
+
+// ErrSchemaBehind means the database lacks migrations this binary embeds.
+var ErrSchemaBehind = errors.New("database schema is behind this binary")
+
+// LatestVersion returns the highest migration version embedded in this binary,
+// read from the numeric prefix of each file name.
+func LatestVersion() (int64, error) {
+	names, err := fs.Glob(files, "*.sql")
+	if err != nil {
+		return 0, err
+	}
+	var latest int64
+	for _, name := range names {
+		prefix, _, _ := strings.Cut(name, "_")
+		version, err := strconv.ParseInt(prefix, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("migration %s: version prefix: %w", name, err)
+		}
+		latest = max(latest, version)
+	}
+	return latest, nil
+}
+
+// CheckCurrent returns ErrSchemaBehind unless the database has applied every
+// migration this binary embeds. A newer database is accepted: migrations add,
+// and code written for an older schema keeps working until a migration says
+// otherwise. A database with no version table counts as version 0.
+func CheckCurrent(ctx context.Context, pool *pgxpool.Pool) error {
+	want, err := LatestVersion()
+	if err != nil {
+		return err
+	}
+	var applied int64
+	err = pool.QueryRow(ctx, `SELECT coalesce(max(version_id), 0) FROM goose_db_version WHERE is_applied`).Scan(&applied)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "42P01" { // undefined_table: never migrated
+		applied, err = 0, nil
+	}
+	if err != nil {
+		return fmt.Errorf("read schema version: %w", err)
+	}
+	if applied < want {
+		return fmt.Errorf("%w: database has version %d, binary needs %d", ErrSchemaBehind, applied, want)
+	}
+	return nil
 }
 
 type boundedLocker struct {
