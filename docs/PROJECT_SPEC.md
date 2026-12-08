@@ -1,6 +1,6 @@
 # QueueFlow project specification
 
-Status: M00–M02 and M07 are implemented. The Go policy package, the PostgreSQL schema and migrations, and the store's claim, complete, and fail operations pass unit and real-PostgreSQL integration tests. Submission (M08), the HTTP API (M09), and workers, heartbeats, and recovery (M10) are not implemented yet. This document describes the intended system, not guarantees already demonstrated. See [ROADMAP.md](ROADMAP.md) for delivery and verification gates and [AGENTS.md](../AGENTS.md) for development conventions.
+Status: M00–M02, M07, and M08 are implemented. The Go policy package, the PostgreSQL schema and migrations, and the store's enqueue, claim, complete, and fail operations pass unit and real-PostgreSQL integration tests. The HTTP API (M09) and workers, heartbeats, and recovery (M10) are not implemented yet. This document describes the intended system, not guarantees already demonstrated. See [ROADMAP.md](ROADMAP.md) for delivery and verification gates and [AGENTS.md](../AGENTS.md) for development conventions.
 
 **Design change, 2026-12-08:** QueueFlow is now PostgreSQL-only. The earlier design delivered jobs through Redis Streams, with a transactional outbox and a dispatcher. Workers now claim jobs directly from PostgreSQL with `FOR UPDATE SKIP LOCKED`. One authoritative store removes the dual-write and transport-loss problems the outbox and reconciler existed to solve. The trade-off is that PostgreSQL carries all queue traffic, and that cost must be measured (M12). The lease, attempt, and conditional-finalization rules below are unchanged from the earlier design.
 
@@ -84,7 +84,18 @@ docs                                       specifications, results, operating no
 - A queue name is 1 to 128 bytes, compared byte for byte (`COLLATE "C"`). The default queue is `default`.
 - Priority is a `SMALLINT`; higher runs first. Ordering is best effort, by `priority DESC, next_run_at, id`. There is no strict FIFO guarantee under concurrency.
 
-**Idempotency (open; decided in M08).** The schema today has a deployment-wide unique key plus a versioned SHA-256 fingerprint of the normalized request. A repeat with equal content returns the existing job, and different content under the same key is a conflict. The improvement spec proposes a per-queue key that always returns the existing ID. That would drop the conflict check, so a client bug that reused a key for different work would go unnoticed. The recommendation is to keep the conflict check and scope the key per queue. Either way, a unique constraint, not a check-then-insert query, resolves concurrent submissions.
+- The payload must be one JSON value in valid UTF-8, with no repeated object keys. Different parsers pick different winners for a repeated key, so such a payload has no single meaning. The payload is stored exactly as submitted. A kind is 1 to 128 bytes.
+
+**Idempotency (decided in M08).**
+- **The key.** It is optional, opaque, case-sensitive, and 1 to 128 bytes. It is unique within its queue, enforced by a partial unique index on `(queue, idempotency_key)`.
+- **The fingerprint.** Each job stores a version-1 SHA-256 fingerprint of what it will do: its kind, payload, priority, effective `max_attempts`, and `run_at` when one was given.
+  - The payload is hashed in canonical form: object keys sorted byte-wise and no insignificant whitespace.
+  - Numbers keep their spelling exactly as written, so `1` and `1.0` differ.
+  - `run_at` is hashed in UTC at microsecond precision.
+- **Repeats.** A repeat with the same key and fingerprint returns the existing job (`Existing`, HTTP `200`). The same key with different content returns `ErrIdempotencyConflict` (HTTP `409`) and inserts nothing.
+- **Why keep the conflict check.** The improvement spec proposed always returning the existing ID. That would hide a client bug that reuses a key for different work.
+- **Concurrent submissions.** `INSERT ... ON CONFLICT DO NOTHING` resolves them, not a check-then-insert query. Inside `EnqueueTx`, a conflict raises no SQL error, so the caller's transaction stays usable.
+- **Lifetime.** Keys and fingerprints last as long as the job. A finished job still owns its key.
 
 ### Handlers
 

@@ -9,7 +9,7 @@ import (
 )
 
 // allMigrations is the number of numbered SQL files in migrations/.
-const allMigrations = 2
+const allMigrations = 3
 
 func TestMigrationsApplyAndRerun(t *testing.T) {
 	pool := newDatabase(t, false)
