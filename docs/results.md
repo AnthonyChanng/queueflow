@@ -5,6 +5,9 @@ and their output), and a "What changed and why" section: the design choices, the
 the failure modes handled, and three interview questions. Numbers here come from commands that
 were actually run. Performance numbers wait for the benchmark harness in M12.
 
+The log starts at M07, when the PostgreSQL-only plan began. Evidence for M00–M02 is in the
+[roadmap](ROADMAP.md).
+
 ---
 
 ## M07: Claim, complete, fail (2026-12-08)
@@ -27,7 +30,7 @@ were actually run. Performance numbers wait for the benchmark harness in M12.
 
 | Item | Value |
 | --- | --- |
-| Code | commit `4cb14af` on branch `improvements` |
+| Code | commit `4cb14af` on branch `improvements`. One documentation file, `AGENTS.md`, had an uncommitted edit during the run. No code did. |
 | Run | 2026-12-08 02:38 UTC |
 | Machine | Apple M2, 8 cores, 8 GB RAM, macOS 27.0 |
 | PostgreSQL | 18.7 (Debian build, pinned image digest), in Docker Compose on the same machine. Docker Engine 29.8.0; the Docker Desktop VM has 8 CPUs and 4,106,604,544 bytes of memory. |
@@ -538,6 +541,11 @@ commit `5827431`, run 2026-12-08 05:50 UTC on a clean tree.
   | No local lease deadline | `TestWorkerStopsAHandlerWhenHeartbeatsCannotGetThrough` |
   | Shutdown records a normal failure instead of releasing | `TestWorkerReleasesJobsAfterTheDrainTimeout` |
 
+- **Hosted CI.** After the push to `main`,
+  [GitHub Actions run 48000145935](https://github.com/AnthonyChanng/queueflow/actions/runs/48000145935)
+  passed at `b065631` on 2026-12-08 06:12 UTC. Both jobs passed: the Go checks, and the PostgreSQL
+  integration tests with the race detector. `b065631` differs from `5827431` only in documentation
+  files. This was the first hosted run of the M07–M10 code.
 - **End-to-end smoke test of both binaries.** It ran in a scratch schema that was then dropped.
   - `cmd/api` and `cmd/worker` ran with their defaults: notifications on and a 1 s poll.
   - A `numbers.aggregate` job submitted with `curl` reached `succeeded` with the right result. Its
