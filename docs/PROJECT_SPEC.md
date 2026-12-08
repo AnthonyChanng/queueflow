@@ -263,4 +263,4 @@ Use real PostgreSQL for concurrency and recovery tests; mocks and SQLite cannot 
 | SIGTERM | Draining is bounded; unfinished jobs return to `queued`. |
 | Repeated `kill -9` of worker processes | Every job reaches `succeeded`; every extra run is explained by a kill (M12). |
 
-Benchmark only after these gates pass. Report workload, worker and batch configuration, hardware, software versions, how PostgreSQL was hosted, throughput, p50/p95/p99 latency, and failures. Run each configuration three times and report the median and range. No throughput number or resume claim is valid until it has been measured.
+Benchmark only after these gates pass. Report workload, worker and batch configuration, hardware, software versions, how PostgreSQL was hosted, throughput, p50/p95/p99 latency, and failures. Run each configuration three times and report the median and range. No throughput number is valid until it has been measured.

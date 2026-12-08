@@ -110,7 +110,7 @@ RETURNING j.*;
 
 ---
 
-## M12: Benchmark and chaos harness (the resume numbers come from here)
+## M12: Benchmark and chaos harness
 
 **`cmd/bench`** with flags: `--jobs`, `--workers`, `--batch`, `--handler-ms` (simulated work, default 0), `--notify` on/off, `--prefill` (enqueue everything first vs. enqueue concurrently while consuming).
 
@@ -131,10 +131,6 @@ Report:
 6. Repeat 10 times and record the results.
 
 Commit results to `docs/benchmarks.md` with a short analysis: where the bottleneck is (CPU? row locks? WAL fsync?), and what changes with batching and NOTIFY.
-
-**Resume bullets this enables:**
-- "Sustained X jobs/s across 16 workers with p99 enqueue-to-start of Y ms and zero duplicate executions in N benchmark runs"
-- "Verified zero job loss under repeated kill -9 of worker processes (10 chaos runs, 50K jobs each), with orphaned jobs recovered within the Z-second lease"
 
 ---
 
