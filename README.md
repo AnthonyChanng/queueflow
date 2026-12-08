@@ -6,17 +6,17 @@ QueueFlow is a Go project for learning how to build a durable, at-least-once bac
 
 ## What works today
 
-**M00–M02 and M07 are complete.** QueueFlow can store jobs, hand them to competing claimers, and record each attempt's outcome:
+**M00–M02, M07, and M08 are complete.** QueueFlow can accept jobs idempotently, hand them to competing claimers, and record each attempt's outcome:
 
 | Area | Available now |
 | --- | --- |
-| Store operations | [`Claim`](internal/store/claim.go) takes a batch of due jobs from one queue with `FOR UPDATE SKIP LOCKED`, and writes the attempt rows in the same statement. [`Complete` and `Fail`](internal/store/finalize.go) record an outcome only for the current, unexpired lease. Retries are scheduled with full-jitter backoff. |
+| Store operations | [`Enqueue` and `EnqueueTx`](internal/store/enqueue.go) add jobs, alone or inside the caller's transaction. An optional idempotency key, unique per queue, makes retries safe: the same content returns the first job, and different content is a conflict. [`Claim`](internal/store/claim.go) takes a batch of due jobs from one queue with `FOR UPDATE SKIP LOCKED`, and writes the attempt rows in the same statement. [`Complete` and `Fail`](internal/store/finalize.go) record an outcome only for the current, unexpired lease. Retries are scheduled with full-jitter backoff. |
 | PostgreSQL | A pinned Compose environment and persistent storage. The job and attempt tables have constraints, queues, priorities, and a claim index. Triggers reject illegal state transitions, even from raw SQL. |
 | Go policies | Job states, attempt limits, queue names, error classes, error-text limits, and [backoff](internal/jobs/backoff.go), with table-driven tests. |
 | Migrations | A command that applies pending schema versions transactionally and serializes concurrent migration runners. |
 | Verification | Local and hosted Go checks, and real PostgreSQL tests. These include 8 concurrent claimers over 10,000 jobs, lease checks, retry limits, rollback, and illegal transitions. |
 
-There is no enqueue API (M08), HTTP API (M09), or worker process with heartbeats and lease recovery (M10) yet. Tests insert jobs with SQL and call the store directly. The design is PostgreSQL-only, with no Redis or outbox. [docs/results.md](docs/results.md) explains each milestone's design choices and alternatives, with interview questions.
+There is no HTTP API (M09) or worker process with heartbeats and lease recovery (M10) yet. Use the store from Go code; the tests show how. The design is PostgreSQL-only, with no Redis or outbox. [docs/results.md](docs/results.md) explains each milestone's design choices and alternatives, with interview questions.
 
 **Delivery semantics (the target for the full release):**
 - **At-least-once.** A job can run more than once if a worker dies or its lease expires mid-job, so handlers must be idempotent.
@@ -71,7 +71,7 @@ go run ./cmd/migrate
 go run ./cmd/migrate
 ```
 
-On an empty database the first run reports two applied migrations, and the second reports zero. A database created during M02 has version 1 already, so its first run reports one. Compose reads `.env` itself, while the `set -a` / source commands export those variables for Go. The Go command does not load `.env` automatically.
+On an empty database the first run reports three applied migrations, and the second reports zero. An older database reports only the versions it is missing. Compose reads `.env` itself, while the `set -a` / source commands export those variables for Go. The Go command does not load `.env` automatically.
 
 PostgreSQL listens on `127.0.0.1:5433` by default so host-side Go commands can reach it. Change `POSTGRES_PORT` in `.env` if that port is occupied. The database is not published on other network interfaces. Data lives in the Compose project's `postgres_data` volume, mounted at `/var/lib/postgresql` for the PostgreSQL 18 image.
 
@@ -108,6 +108,11 @@ M07's [claim_test.go](tests/integration/claim_test.go) adds:
 - retry to dead, and permanent failure;
 - persisted backoff and error-text limits;
 - rollback when finalization fails, and illegal transitions in raw SQL.
+
+M08's [enqueue_test.go](tests/integration/enqueue_test.go) adds:
+- concurrent identical submissions that create one job;
+- conflicts on reused keys, and per-queue key scope;
+- `EnqueueTx` commit and rollback together with the caller's own rows.
 
 ## Stop or reset local data
 
@@ -163,4 +168,4 @@ Errors wrap a named sentinel, so callers can use `errors.Is(err, jobs.ErrInvalid
 - [M02 walkthrough](docs/M02_WALKTHROUGH.md): how the database pieces fit together, with interview talking points. The outbox it describes was removed in M07.
 - [Contributor instructions](AGENTS.md): project conventions and testing expectations.
 
-Next is **M08: enqueue with idempotency**. The PostgreSQL-only plan retired M03–M06; see the [roadmap](docs/ROADMAP.md).
+Next is **M09: HTTP submission and query API**. The PostgreSQL-only plan retired M03–M06; see the [roadmap](docs/ROADMAP.md).

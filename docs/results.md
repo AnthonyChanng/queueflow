@@ -225,3 +225,132 @@ docker compose up -d --wait --wait-timeout 60
 export QUEUEFLOW_TEST_DATABASE_URL="$DATABASE_URL"
 go test -race -tags=integration -count=1 -timeout=2m -v ./tests/integration/...
 ```
+
+---
+
+## M08: Enqueue with idempotency (2026-12-08)
+
+### Result
+
+- `Store.Enqueue` durably adds a job and returns its ID once the insert has committed.
+- `Store.EnqueueTx` adds a job inside the caller's transaction, so the job commits or rolls back
+  with the business change that caused it.
+- An optional idempotency key makes a submission safe to retry. A repeat with the same key and the
+  same content returns the first job. The same key with different content returns
+  `ErrIdempotencyConflict` and inserts nothing.
+- Keys are unique within a queue.
+- 16 concurrent identical submissions created exactly one job, and all 16 callers got its ID.
+
+### Setup
+
+Same machine, PostgreSQL 18.7 in Compose, and Go 1.27.4 as M07. Code at commit `3067ce7`, run
+2026-12-08 04:00 UTC.
+
+### Evidence
+
+Every M07 command passed again at `3067ce7`, with the integration suite run both with and without
+`-race`.
+- `go test -v ./internal/...` reports 111 passing tests and subtests. The new ones cover canonical
+  JSON, submission validation, and fingerprint equality.
+- **Golden fingerprint.** It was computed outside Go from the documented format, with
+  `printf ... | shasum -a 256` (the exact command is in
+  [`submission_test.go`](../internal/jobs/submission_test.go)).
+- **Integration tests.** The suite has 30 top-level tests, 6 of them new in
+  [`enqueue_test.go`](../tests/integration/enqueue_test.go).
+- **The tests catch real bugs.** Two bugs were injected by hand and removed:
+  - Deleting `ON CONFLICT ... DO NOTHING` made the concurrency test fail with
+    `duplicate key value violates unique constraint "jobs_queue_idempotency_key_idx"`.
+  - Skipping the fingerprint comparison made all five conflict cases fail. A reused key with
+    different content was then silently accepted.
+
+### What changed and why
+
+**Problem.**
+- Producers need a way to add jobs that survives retries. A client whose request times out cannot
+  tell whether the job was created. Retrying without a key can create a duplicate job.
+- Producers that write business data also need the job to commit with that data. Otherwise a crash
+  between the two writes loses the job or orphans it.
+
+**What was added.**
+- [`internal/store/enqueue.go`](../internal/store/enqueue.go): `Enqueue` and `EnqueueTx`.
+- [`internal/jobs/submission.go`](../internal/jobs/submission.go): validation, defaults, and the
+  fingerprint.
+- [`internal/jobs/canonical.go`](../internal/jobs/canonical.go): canonical JSON.
+- [`migrations/00003_queue_scoped_idempotency.sql`](../migrations/00003_queue_scoped_idempotency.sql):
+  a per-queue unique index on the key, and a 128-byte bound on the kind.
+
+**Decisions and alternatives.**
+
+- **Keep the conflict check.** The improvement spec said a repeated key should always return the
+  existing ID. That turns a client bug into silent data loss. Suppose a client reuses `order-42`
+  for a different order: it gets back the first order's job and believes the second was queued.
+  Comparing a fingerprint costs one hash and makes that bug loud.
+
+- **Scope keys per queue.** Producers on different queues can choose keys without coordinating.
+  The scope belongs in the unique index, not only in application code, so concurrent inserts are
+  still decided by PostgreSQL.
+
+- **`INSERT ... ON CONFLICT DO NOTHING`, then read the existing row.**
+  - Alternative: check, then insert. Two callers can both see no row and both insert.
+  - Alternative: insert and catch the unique-violation error (23505). That works in autocommit. But
+    inside `EnqueueTx`, any SQL error aborts the caller's whole transaction, including their
+    business writes.
+  - With `DO NOTHING`, a concurrent insert of the same key makes PostgreSQL wait for the other
+    transaction, then skip if it committed. The follow-up `SELECT` is a new statement, so under
+    READ COMMITTED it sees that row.
+
+- **What the fingerprint covers.**
+  - It covers what the job will do: its kind, payload, priority, effective `max_attempts`, and an
+    explicit `run_at`.
+  - It leaves out an omitted `run_at`, because "now" differs on every retry.
+  - It leaves out the queue and key, because they define the scope of the comparison.
+  - The payload is hashed in canonical form, so reordered keys or added whitespace still count as
+    a retry. Number spelling is kept: `1` and `1.0` conflict. Normalizing numbers would mean
+    deciding whether `9007199254740993` equals `9007199254740992`, which float conversion gets
+    wrong.
+  - The payload itself is stored as submitted. The canonical form is used only for hashing.
+
+- **Reject duplicate object keys.** In `{"a":1,"a":2}`, different parsers keep different values. The
+  handler and the fingerprint could then disagree about what the job means.
+
+- **A versioned format.** `fingerprint_version` is stored with each hash. A future format can then
+  be introduced without misreading old rows as conflicts. A golden test, computed outside Go, pins
+  version 1.
+
+**Failure modes handled**
+
+| Situation | What happens | Shown by |
+| --- | --- | --- |
+| A client retries after a timeout, possibly concurrently | One job; every caller gets its ID | `TestConcurrentIdenticalSubmissionsCreateOneJob` |
+| A client reuses a key for different work | `ErrIdempotencyConflict`; the first job is unchanged | `TestIdempotencyKeyRules` |
+| The same request is sent with reordered JSON keys | Treated as a retry | `TestIdempotencyKeyRules` |
+| A crash between a business write and the enqueue | `EnqueueTx` puts both in one transaction; a rollback removes both | `TestEnqueueTxCommitsWithTheCallersTransaction` |
+| A conflict in the middle of a caller's transaction | No SQL error; the caller can continue and commit | `TestEnqueueTxConflictKeepsTheCallersTransactionUsable` |
+| Malformed, ambiguous, or oversized input | Rejected before any write | `TestNormalizeRejectsInvalidSubmissions`, `TestEnqueueRejectsInvalidSubmissionWithoutWriting` |
+
+**Limits.**
+- Keys never expire, because no retention policy exists yet.
+- Under REPEATABLE READ or SERIALIZABLE, `EnqueueTx` can return a serialization failure when
+  another transaction committed the same key. The caller retries its whole transaction, as
+  PostgreSQL requires at those levels.
+
+**Interview questions you should be able to answer**
+
+1. *Two requests with the same idempotency key arrive at the same moment. Walk through what
+   PostgreSQL does.*
+   - Both run `INSERT ... ON CONFLICT DO NOTHING`. The first inserts the index entry.
+   - The second finds the uncommitted entry and waits for the first transaction to finish.
+   - If the first commits, the second inserts nothing and returns no row. It then reads the
+     committed row and compares fingerprints.
+   - If the first rolls back, the second's insert goes ahead. Exactly one job exists either way.
+2. *Why not catch the unique-violation error and look the row up?*
+   - In autocommit it works.
+   - Inside the caller's transaction, any error aborts the transaction, so the caller's other
+     writes are lost too. `DO NOTHING` reports the conflict as "no row returned", which leaves the
+     transaction usable.
+3. *Why does the fingerprint keep `1` and `1.0` distinct, and why are duplicate keys rejected?*
+   - Treating them as equal means converting numbers. Floats cannot represent every JSON integer,
+     so two different payloads could then compare equal.
+   - Duplicate keys have no single meaning. The fingerprint and the handler might each read a
+     different value.
+   - Strictness here can only cause a visible conflict, never a silently wrong job.

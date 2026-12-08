@@ -2,10 +2,10 @@
 
 This roadmap implements [PROJECT_SPEC.md](PROJECT_SPEC.md) in small, independently verifiable steps. Follow [AGENTS.md](../AGENTS.md) for conventions. Complete only the scope requested for a session.
 
-Status: **M00–M02 and M07 complete; M08 is next.** The repository contains:
+Status: **M00–M02, M07, and M08 complete; M09 is next.** The repository contains:
 - the Go policy package;
 - the PostgreSQL Compose environment, schema, and migration command;
-- the store's claim, complete, and fail operations, with transition triggers;
+- the store's enqueue (with per-queue idempotency), claim, complete, and fail operations, with transition triggers;
 - unit and integration tests, and CI workflows.
 
 Submission, workers, recovery, and the HTTP API are not implemented yet. A milestone is complete only after its exit checks pass; record the evidence when updating this file.
@@ -80,6 +80,15 @@ Add a migration with `queue`, `priority`, and the `cancelled` state; replace the
 **Exit check:** concurrent identical keys create one job and every caller gets its ID; the chosen conflict rule is tested; a rolled-back caller transaction leaves no job; requests without a key create distinct jobs.
 
 **Learn:** uniqueness under races, transactional enqueue, and why a fingerprint matters.
+
+**Evidence (2026-12-08, commit `3067ce7`):** every check passed, with the integration suite run both with and without `-race`.
+- The decision was made: keep the fingerprint conflict check, and scope keys per queue (migration 00003).
+- 16 concurrent identical submissions created one job, and every caller got its ID.
+- Every kind of content change conflicts. Equal content in another JSON spelling replays.
+- An `EnqueueTx` rollback removes the job and the caller's own row. A conflict inside `EnqueueTx` leaves the transaction usable.
+- Hand-injected bugs showed the tests are sensitive. Removing `ON CONFLICT DO NOTHING`, or skipping the fingerprint comparison, made the tests fail.
+
+[results.md](results.md#m08-enqueue-with-idempotency-2026-12-08) has the details.
 
 ## M09 — HTTP submission and query API
 
