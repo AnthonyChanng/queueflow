@@ -6,24 +6,26 @@ QueueFlow is a Go project for learning how to build a durable, at-least-once bac
 
 ## What works today
 
-**M00–M02 and M07–M10 are complete.** QueueFlow accepts jobs over HTTP or from Go and runs them on workers. The workers renew their leases while handlers run, and they recover the jobs of workers that crash or stop:
+**M00–M02 and M07–M11 are complete.** QueueFlow accepts jobs over HTTP, from Go, or from the command line, and runs them on workers. The workers renew their leases while handlers run, and they recover the jobs of workers that crash or stop. Metrics, JSON logs, and the `queueflow` command show what the queue is doing:
 
 | Area | Available now |
 | --- | --- |
 | Store operations | [`Enqueue` and `EnqueueTx`](internal/store/enqueue.go) add jobs, alone or inside the caller's transaction. An optional idempotency key, unique per queue, makes retries safe: the same content returns the first job, and different content is a conflict. [`Claim`](internal/store/claim.go) takes a batch of due jobs from one queue with `FOR UPDATE SKIP LOCKED`, and writes the attempt rows in the same statement. [`Complete` and `Fail`](internal/store/finalize.go) record an outcome only for the current, unexpired lease. Retries are scheduled with full-jitter backoff. [`Heartbeat`, `Release`, and `RecoverExpired`](internal/store/lease.go) renew, give back, and recover leases. |
 | Workers | [`cmd/worker`](cmd/worker/main.go) claims due jobs from one queue and runs up to `QUEUEFLOW_CONCURRENCY` handlers at once. Heartbeats renew each lease every lease/3. Every worker returns expired leases to the queue. Shutdown drains running jobs, then releases the rest. A panicking handler fails only its own attempt. New jobs wake idle workers through `LISTEN/NOTIFY`, with polling as the fallback. See [Run a worker](#run-a-worker). |
 | HTTP API | [`cmd/api`](cmd/api/main.go) handles submission with an `Idempotency-Key` header, job and attempt lookup, and health and readiness checks. It decodes requests strictly and maps errors to stable codes. See [Run the API](#run-the-api). |
+| Command line | [`cmd/queueflow`](cmd/queueflow/main.go) adds, counts, inspects, cancels, and retries jobs, and applies migrations. It uses the same store operations as the API and the workers. See [Use the queueflow command](#use-the-queueflow-command). |
+| Metrics and logs | Workers and the API serve Prometheus metrics at `/metrics`: attempts by outcome, how long jobs waited to start, handler duration, claim batch size, recovered leases, and queue depth by state. No label holds a job ID, a worker ID, or error text, so the number of series does not grow with the number of jobs. Logs are JSON lines with the job ID, attempt, and worker ID. See [Metrics and logs](#metrics-and-logs). |
 | PostgreSQL | A pinned Compose environment and persistent storage. The job and attempt tables have constraints, queues, priorities, and a claim index. Triggers reject illegal state transitions, even from raw SQL. |
 | Go policies | Job states, attempt limits, queue names, error classes, error-text limits, and [backoff](internal/jobs/backoff.go), with table-driven tests. |
 | Migrations | A command that applies pending schema versions transactionally and serializes concurrent migration runners. |
-| Verification | Local and hosted Go checks, and real PostgreSQL tests. These include 8 concurrent claimers over 10,000 jobs, lease checks, retry limits, rollback, and illegal transitions. A process test kills a real worker with `kill -9` mid-job and checks that another worker finishes the job. |
+| Verification | Local and hosted Go checks, and real PostgreSQL tests. These include 8 concurrent claimers over 10,000 jobs, lease checks, retry limits, rollback, and illegal transitions. A process test kills a real worker with `kill -9` mid-job and checks that another worker finishes the job. Another test follows one flaky job through the logs, its attempt history, and the metrics. |
 
-Not built yet: metrics and an admin CLI (M11), and benchmarks under load (M12). There is no authentication, so keep the API on loopback. The design is PostgreSQL-only, with no Redis or outbox. [docs/results.md](docs/results.md) explains each milestone's design choices and alternatives, with interview questions.
+Not built yet: benchmarks and chaos tests under load (M12), so there are no throughput or latency numbers yet. There is no authentication, so keep the API and the metrics addresses on loopback. The design is PostgreSQL-only, with no Redis or outbox. [docs/results.md](docs/results.md) explains each milestone's design choices and alternatives, with interview questions.
 
 **Delivery semantics:**
 - **At-least-once.** A job can run more than once if a worker dies or its lease expires mid-job, so handlers must be idempotent.
 - **Ordering** is best effort by `priority DESC, next_run_at, id`. There is no strict FIFO under concurrency.
-- **States:** jobs go `queued → running → succeeded`, `running → queued` (retry), `running → dead`, and `queued → cancelled`. `succeeded`, `dead`, and `cancelled` are final.
+- **States:** jobs go `queued → running → succeeded`, `running → queued` (retry), `running → dead`, and `queued → cancelled`. `succeeded`, `dead`, and `cancelled` are final. To run a dead or cancelled job again, `queueflow retry` adds a new job that copies it.
 
 ## Get the code
 
@@ -47,9 +49,9 @@ go test -race ./...
 go build ./...
 ```
 
-`gofmt -l .` should print nothing. Format any listed Go files and rerun the checks. `go build ./...` compiles all packages, including the two commands: `cmd/migrate` and `cmd/api`.
+`gofmt -l .` should print nothing. Format any listed Go files and rerun the checks. `go build ./...` compiles all packages, including the four commands: `cmd/migrate`, `cmd/api`, `cmd/worker`, and `cmd/queueflow`.
 
-The baseline checks do not require a running database. M02 adds `pgx/v5` for PostgreSQL connections and Goose for migration version tracking and transaction handling; their versions are pinned in `go.mod` and checksums are recorded in `go.sum`. The module path is `github.com/anthonychanng/queueflow`; the repository need not be published to build locally.
+The baseline checks do not require a running database. M02 adds `pgx/v5` for PostgreSQL connections and Goose for migration version tracking and transaction handling; their versions are pinned in `go.mod` and checksums are recorded in `go.sum`. M11's tests read the metrics output with Prometheus's own parser (`prometheus/common`). Only tests import it: no command links any Prometheus code. The module path is `github.com/anthonychanng/queueflow`; the repository need not be published to build locally.
 
 [GitHub Actions](.github/workflows/ci.yml) runs the same formatting, vet, unit-test, race, and build checks on pushes and pull requests. A separate job runs PostgreSQL integration tests with the race detector. It reads the Go version from `go.mod`; actions are pinned to commit hashes, and PostgreSQL is pinned to the same image digest in CI and Compose. Both jobs passed on the [initial published commit](https://github.com/AnthonyChanng/queueflow/actions/runs/46801979565); the badge above links to current CI results.
 
@@ -73,7 +75,7 @@ go run ./cmd/migrate
 go run ./cmd/migrate
 ```
 
-On an empty database the first run reports three applied migrations, and the second reports zero. An older database reports only the versions it is missing. Compose reads `.env` itself, while the `set -a` / source commands export those variables for Go. The Go command does not load `.env` automatically.
+On an empty database the first run reports four applied migrations, and the second reports zero. `go run ./cmd/queueflow migrate` does the same. An older database reports only the versions it is missing. Compose reads `.env` itself, while the `set -a` / source commands export those variables for Go. The Go command does not load `.env` automatically.
 
 PostgreSQL listens on `127.0.0.1:5433` by default so host-side Go commands can reach it. Change `POSTGRES_PORT` in `.env` if that port is occupied. The database is not published on other network interfaces. Data lives in the Compose project's `postgres_data` volume, mounted at `/var/lib/postgresql` for the PostgreSQL 18 image.
 
@@ -110,6 +112,7 @@ curl localhost:8080/readyz
 - Repeating it with the same `Idempotency-Key` returns `200` and the same ID. Different content under the same key returns `409`.
 - Supported kinds are `numbers.aggregate`, `demo.flaky`, and `demo.sleep` ([catalog](internal/catalog/kinds.go)).
 - The full request and error contract is in the [spec](docs/PROJECT_SPEC.md#http-api-m09).
+- `GET /metrics` reports how many jobs are in each state; see [Metrics and logs](#metrics-and-logs).
 - The API has no authentication yet, so keep it on loopback.
 - Jobs stay `queued` until a worker runs them; see the next section.
 
@@ -134,11 +137,108 @@ Submit jobs through [the API](#run-the-api) or with `Store.Enqueue` from Go. Eac
 | `QUEUEFLOW_DRAIN` | `10s` | How long shutdown waits for running jobs before releasing them |
 | `QUEUEFLOW_NOTIFY` | `true` | Listen for new-job notifications. The API's own `QUEUEFLOW_NOTIFY` (also `true` by default) controls sending them. |
 | `QUEUEFLOW_WORKER_ID` | host-pid-random | Name recorded on each attempt |
+| `QUEUEFLOW_METRICS_ADDR` | not served | Address for this worker's `GET /metrics`, such as `127.0.0.1:9100`. Port `0` picks a free port and logs it. |
+| `QUEUEFLOW_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`. The API reads it too. |
 
 - The first SIGINT or SIGTERM starts a graceful shutdown; a second one exits at once.
 - After a crash or `kill -9`, the worker's jobs run again once their leases expire: up to the lease plus one recovery interval.
 - A job can run more than once, so handlers must be idempotent. The built-in kinds are.
-- The worker refuses to start if the database is missing migrations.
+- The worker refuses to start if the database is missing migrations, if its metrics address is busy, or if the log level is not one it knows.
+
+## Use the queueflow command
+
+`queueflow` is the operator's tool. It reads `DATABASE_URL` and works on the database directly, so the API does not have to be running. With `.env` loaded and migrations applied:
+
+```sh
+go run ./cmd/queueflow enqueue -kind demo.flaky -payload '{"fail_times":2}'
+go run ./cmd/queueflow stats
+go run ./cmd/queueflow inspect <job_id>
+```
+
+| Command | What it does |
+| --- | --- |
+| `enqueue -kind K -payload JSON` | Adds a job and prints its ID. Options: `-queue`, `-priority`, `-max-attempts`, `-delay 30s` or `-run-at 2026-12-09T10:00:00Z`, and `-key` for an idempotency key. `-payload -` reads the payload from standard input. The job gets the same checks as one sent to the API, including the list of supported kinds. |
+| `stats [-json]` | Counts each queue's jobs by state. `DUE` is the part of `QUEUED` that could run now. `OLDEST DUE` is how long the longest-waiting of those has waited, which shows whether workers are keeping up. |
+| `inspect [-json] <job_id>` | Shows one job and each of its attempts: the worker, the start time, how long it took, and the error. |
+| `cancel <job_id>` | Cancels a queued job, including one waiting to retry. A job that is running or finished is refused. |
+| `retry <job_id>` | Runs a dead or cancelled job again, as a new job with the same queue, kind, payload, priority, and attempt limit. It prints the new job's ID. |
+| `migrate` | Applies pending migrations, like `go run ./cmd/migrate`. |
+
+This is `inspect` for a `demo.flaky` job that failed twice and then succeeded, from a real run:
+
+```text
+Job         00c97572-896f-4dc8-877e-3ae7a185e016
+Queue       default
+Kind        demo.flaky
+Status      succeeded
+Priority    0
+Attempts    3 of 3
+Created     2026-12-08T23:04:20.016Z
+Finished    2026-12-08T23:04:25.091Z
+Last error  planned failure on attempt 2 of 2
+Result      {"attempt":3}
+
+ATTEMPT  STATUS     WORKER    STARTED                   TOOK  ERROR
+1        failed     worker-a  2026-12-08T23:04:20.019Z  4ms   retryable: planned failure on attempt 1 of 2
+2        failed     worker-a  2026-12-08T23:04:21.069Z  7ms   retryable: planned failure on attempt 2 of 2
+3        succeeded  worker-a  2026-12-08T23:04:25.087Z  5ms   -
+```
+
+- **Output.** The result goes to standard output, and notes and errors go to standard error, so a script can capture a job ID with `id=$(queueflow enqueue ...)`.
+- **Exit status.** `0` means done. `1` means the command ran and failed, such as an unknown job ID or a job that cannot be cancelled. `2` means the command line was wrong and nothing was attempted.
+- **Retry makes a copy.** A finished job never changes, so its attempts stay on record. The new job starts with zero attempts and no idempotency key, and the two are linked: `inspect` and `GET /v1/jobs/{id}` show `retried_as` on the old job and `retry_of` on the new one. A job has at most one retry, so running `retry` twice prints the same ID. To run the work a third time, retry the copy.
+- **Keys and delays.** `-delay` cannot be used with `-key`. A delay gives a new run time on every run, and the run time is part of what a key is compared on, so a repeat would conflict. Use `-run-at` with a key.
+- **Access.** Anyone who can run this command with the database's credentials can add, cancel, and retry jobs. It has no separate permissions.
+
+## Metrics and logs
+
+A worker serves its metrics when it is given an address. The API serves the queue's depth on its own port:
+
+```sh
+QUEUEFLOW_METRICS_ADDR=127.0.0.1:9100 go run ./cmd/worker
+curl -s localhost:9100/metrics    # what this worker has done
+curl -s localhost:8080/metrics    # how many jobs are in each state
+```
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `queueflow_jobs_processed_total` | counter | `queue`, `kind`, `outcome` | Attempts this worker finished. The outcome is `succeeded`, `retried`, `dead`, `released` (given back at shutdown), `lease_lost`, or `error` (the outcome could not be recorded). |
+| `queueflow_job_wait_seconds` | histogram | `queue` | Time from a job becoming due to a worker claiming it, measured by PostgreSQL's clock. For a job with no delay this is its enqueue-to-start time. |
+| `queueflow_handler_duration_seconds` | histogram | `queue`, `kind` | How long a handler ran for one attempt. |
+| `queueflow_claim_batch_size` | histogram | `queue` | Jobs returned by one claim. The `0` bucket counts claims that found nothing. |
+| `queueflow_leases_recovered_total` | counter | `result` | Expired leases this worker took back: `requeued` or `dead`. |
+| `queueflow_queue_jobs` | gauge | `queue`, `state` | Jobs in each state. The API reads this from PostgreSQL at every scrape. |
+
+After the flaky job above, a job that died, and its retry, the worker's page included these lines:
+
+```text
+queueflow_jobs_processed_total{queue="default",kind="demo.flaky",outcome="dead"} 2
+queueflow_jobs_processed_total{queue="default",kind="demo.flaky",outcome="retried"} 2
+queueflow_jobs_processed_total{queue="default",kind="demo.flaky",outcome="succeeded"} 1
+```
+
+- **Labels stay bounded.** A label never holds a job ID, a worker ID, or error text. Those go to the logs. A kind that is not in the worker's catalog is counted as `other`. Every series is created at zero when the worker starts: with the three built-in kinds a worker serves 113 series, however many jobs it runs.
+- **Queue depth grows with the number of queues.** It has five series for each queue that has a job. Whoever submits a job chooses its queue name, so do not let untrusted clients choose queue names.
+- **Each worker reports its own work.** Add the workers together in Prometheus. Queue depth describes the database, so the API reports it once.
+- **A worker serves metrics only when `QUEUEFLOW_METRICS_ADDR` is set.** Several workers on one host cannot share a default port.
+- **A failed scrape fails completely.** If the API cannot read PostgreSQL, `/metrics` returns `500` instead of a page with the queue depth missing, which would read as "no jobs".
+- **No client library.** [internal/metrics](internal/metrics/metrics.go) writes the Prometheus text format itself, and the tests check it with Prometheus's own parser.
+- The metrics addresses have no authentication, so keep them on loopback.
+
+Logs are JSON, one object per line, on standard error, with times in UTC. The API logs each accepted job, and a worker logs one line per finished attempt. Searching the logs for a job's ID gives its history:
+
+```sh
+go run ./cmd/worker 2>worker.log
+grep <job_id> worker.log
+```
+
+```text
+{"time":"2026-12-08T23:04:20.027598Z","level":"INFO","msg":"attempt failed","worker_id":"worker-a","queue":"default","job_id":"00c97572-896f-4dc8-877e-3ae7a185e016","kind":"demo.flaky","attempt":1,"duration_ms":0,"status":"queued","class":"retryable","code":"","error":"planned failure on attempt 1 of 2"}
+{"time":"2026-12-08T23:04:21.081389Z","level":"INFO","msg":"attempt failed","worker_id":"worker-a","queue":"default","job_id":"00c97572-896f-4dc8-877e-3ae7a185e016","kind":"demo.flaky","attempt":2,"duration_ms":0,"status":"queued","class":"retryable","code":"","error":"planned failure on attempt 2 of 2"}
+{"time":"2026-12-08T23:04:25.097608Z","level":"INFO","msg":"job succeeded","worker_id":"worker-a","queue":"default","job_id":"00c97572-896f-4dc8-877e-3ae7a185e016","kind":"demo.flaky","attempt":3,"duration_ms":0}
+```
+
+The `attempt` and `worker_id` in a log line match a row of `queueflow inspect`. Payloads and results are never logged.
 
 ## Run PostgreSQL integration tests
 
@@ -178,6 +278,13 @@ M10 adds:
 - [worker_test.go](tests/integration/worker_test.go): the worker loop, covering retries, panics, lease loss, a blocked heartbeat, drain and release, notification wake-up, and three workers sharing a queue;
 - [process_test.go](tests/integration/process_test.go): the real `cmd/worker` binary, killed with SIGKILL mid-job, drained on SIGTERM, and refused against an old schema.
 
+M11 adds:
+- [admin_test.go](tests/integration/admin_test.go): queue counts, cancel (including 300 jobs that claimers and cancellers compete for), and retry (16 concurrent retries create one copy);
+- [observability_test.go](tests/integration/observability_test.go): one flaky job followed through logs, attempt history, and metrics; a fixed set of series; queue depth from the API; and the real worker binary serving `/metrics`;
+- [cli_test.go](tests/integration/cli_test.go): every `queueflow` command against a real schema, and the built binary's output and exit status.
+
+These tests use real time, with leases as short as 400 ms. Run them on a machine that stays awake: if the computer sleeps during a run, the database container's clock jumps forward when it wakes, leases expire early, and a timing test can fail.
+
 ## Stop or reset local data
 
 ```sh
@@ -203,6 +310,8 @@ Read the code in this order:
 2. [claim.go](internal/store/claim.go), [finalize.go](internal/store/finalize.go), and [lease.go](internal/store/lease.go) for the SQL.
 3. [00002_postgres_only_claims.sql](migrations/00002_postgres_only_claims.sql) for the schema changes and triggers.
 4. [worker.go](internal/worker/worker.go) for the claim loop, heartbeats, recovery, and shutdown.
+5. [metrics.go](internal/metrics/metrics.go) for the metrics format, and [worker/metrics.go](internal/worker/metrics.go) for what the worker counts and why its labels are bounded.
+6. [admin.go](internal/store/admin.go) for cancel and retry, and [cli.go](internal/cli/cli.go) for the command that calls them.
 
 The comments explain the locking and ordering decisions. Run the policy tests with names and examples visible:
 
@@ -233,4 +342,4 @@ Errors wrap a named sentinel, so callers can use `errors.Is(err, jobs.ErrInvalid
 - [M02 walkthrough](docs/M02_WALKTHROUGH.md): how the database pieces fit together, with interview talking points. The outbox it describes was removed in M07.
 - [Contributor instructions](AGENTS.md): project conventions and testing expectations.
 
-Next is **M11: observability and CLI**: metrics, and a `queueflow` command to inspect, retry, and cancel jobs. The PostgreSQL-only plan retired M03–M06; see the [roadmap](docs/ROADMAP.md).
+Next is **M12: the benchmark and chaos harness**, which measures throughput and latency and kills workers under load. The PostgreSQL-only plan retired M03–M06; see the [roadmap](docs/ROADMAP.md).

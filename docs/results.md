@@ -711,3 +711,295 @@ to answer the questions a single SQL statement cannot:
      the connection is up.
    - Notifications are still only a hint. They are lost while a connection reconnects, and retries
      that become due are never notified. Polling is the guarantee.
+
+---
+
+## M11: Observability and CLI (2026-12-08)
+
+### Result
+
+- Workers and the API serve Prometheus metrics at `/metrics`: attempts by outcome, how long jobs
+  waited to start, handler duration, claim batch size, recovered leases, and queue depth by state.
+- A worker with the three built-in kinds serves 113 series. The set was the same before and after
+  jobs ran, including a job of a kind the worker does not know.
+- Logs are JSON lines. One `demo.flaky` job that failed twice and then succeeded was found in the
+  logs by its ID: 4 lines, whose attempt numbers and worker ID matched its 3 stored attempts.
+- The `queueflow` command adds, counts, inspects, cancels, and retries jobs, and applies
+  migrations.
+- `cancel` and a competing claim never both win. `retry` adds a new job that copies a dead or
+  cancelled one, and 16 retries of one job at the same moment created one copy.
+- No performance number is reported here. M12 measures throughput and latency.
+
+### Setup
+
+Same machine, PostgreSQL 18.7 in Compose, Go 1.27.4, and Docker Engine 29.8.0 as M07 (Apple M2,
+8 cores, macOS 27.0). The final checks ran on 2026-12-08 at 23:08 UTC, on the tree that the M11
+commit records. The laptop was on battery with its lid closed all evening, which matters for one
+finding under Evidence.
+
+### Evidence
+
+- Every baseline command passed: `gofmt -l .`, `go vet ./...`, `go vet -tags=integration ./...`,
+  `go build ./...`, `go test ./...`, and `go test -race ./...`.
+- `go test -race -v ./...` reports 207 passing unit tests and subtests (145 at M10). The new ones
+  cover the metrics format, the logger, the worker's label rules, and the command line's
+  argument checks.
+- The integration suite has 75 top-level tests, 22 of them new, and passed with and without
+  `-race`:
+  - 9 in [`admin_test.go`](../tests/integration/admin_test.go), for `Stats`, `Cancel`, `Retry`,
+    and the wait time a claim reports;
+  - 6 in [`observability_test.go`](../tests/integration/observability_test.go), for logs,
+    metrics, and the API's `retry_of` and `retried_as` fields;
+  - 7 in [`cli_test.go`](../tests/integration/cli_test.go), for the `queueflow` commands.
+- **One job, traced.** `TestAJobCanBeFollowedThroughLogsAttemptsAndMetrics` runs the API and a
+  worker in the test process, both logging to one buffer.
+  - A `demo.flaky` job with `fail_times` 2 was submitted over HTTP.
+  - 4 log lines carried its ID: `job enqueued` from the API, then `attempt failed` for attempts 1
+    and 2, then `job succeeded` for attempt 3.
+  - Each worker line's attempt number, worker ID, and error text matched the attempt row with the
+    same number.
+  - The counters read 2 `retried` and 1 `succeeded` for `demo.flaky`.
+- **Bounded labels.** The same test also ran a `numbers.aggregate` job and a job of kind
+  `mystery.kind`, which the worker's catalog lacks. The set of series was read before any job and
+  again after all 5 attempts. Both sets had 113 series, and the unknown kind was counted under
+  `kind="other"`. No job ID, worker ID, kind name, or error text from those jobs appeared anywhere
+  on the page.
+- **The format is checked by Prometheus's own parser.** The tests parse every page with
+  `expfmt.TextParser` from `prometheus/common` and compare values. `go list -deps ./cmd/...`
+  lists no Prometheus package, so no command links that code.
+- **Cancel against claim.** `TestCancelAndClaimNeverBothWin` enqueues 300 jobs, then runs 4
+  claimers from the front of the queue and 4 cancellers from the back. In one run 237 jobs were
+  claimed and 63 cancelled. The split varies by run. The sum is always 300, no job is in both
+  sets, and every cancelled job has zero attempts.
+- **The real binaries.** A smoke test ran `cmd/api`, `cmd/worker`, and `cmd/queueflow` against a
+  scratch schema that was then dropped.
+  - `queueflow enqueue` added a `demo.flaky` job. `queueflow inspect` showed 3 attempts, the last
+    one `succeeded`. The README shows that output.
+  - A job that died was retried with `queueflow retry`. A second `retry` printed the same new ID.
+  - `queueflow cancel` on an already cancelled job exited with status 1.
+  - The worker's page had 113 series on 123 lines. For `demo.flaky` it read 2 `retried`,
+    1 `succeeded`, and 2 `dead`. The wait histogram had 6 observations, and the batch histogram
+    counted 6 jobs over 12 claims.
+- **The tests catch real bugs.** Each bug below was injected alone, and the named test was run
+  against it. All 14 tests failed, and every file was restored.
+
+  | Injected bug | Failing test |
+  | --- | --- |
+  | The raw kind is used as a label | `TestAJobCanBeFollowedThroughLogsAttemptsAndMetrics` (series changed) |
+  | A retried attempt is not counted | the same test |
+  | A success is logged only at debug level | the same test (3 lines, not 4) |
+  | The API serves a queue depth cached at startup | `TestAPIMetricsReportQueueDepthFromPostgreSQL` |
+  | A failing collector still returns `200` | `TestHandlerFailsTheWholeScrapeWhenACollectorFails` |
+  | Histogram bounds are exclusive | `TestHistogramBucketsAreCumulativeAndInclusive` |
+  | Label values are not escaped | `TestLabelValuesAndHelpAreEscaped` |
+  | Wait time is measured from creation, not from the due time | `TestClaimReportsHowLongTheJobWaited` |
+  | `Stats` counts scheduled jobs as due | `TestStatsCountsJobsByQueueAndState` |
+  | `Cancel` reads the status without locking the row | `TestCancelAndClaimNeverBothWin` (a constraint also rejected the write) |
+  | Concurrent retries are not reconciled | `TestConcurrentRetriesCreateOneCopy` (unique index violation) |
+  | `Retry` copies the idempotency key | `TestRetryRunsADeadJobAgainAsALinkedCopy` (unique index violation) |
+  | `Retry` accepts a succeeded job | `TestRetryAcceptsOnlyDeadAndCancelledJobs` |
+  | `queueflow enqueue` sends no notification | `TestCLIEnqueueWakesAListeningWorker` |
+
+  The `Retry` bug needed two edits. `Retry` refuses a wrong status both in its SQL and in Go, and
+  with only one of them removed the test still passed, because the other still refused.
+
+- **A finding about clocks.** During verification, `TestWorkerHeartbeatKeepsALongJob` (an M10
+  test) failed in one full `-race` run: the job took 2 attempts, not 1.
+  - It was not caused by M11. Run alone 12 times, it failed once at the M10 commit `d1a6546` and
+    once with the M11 changes, with `-race` and without: 4 failures in 48 runs.
+  - The failing run's log shows no failed heartbeat. The lease simply expired.
+  - The cause was the laptop. With its lid closed, on battery, macOS put it to sleep every few
+    minutes (`pmset -g log` shows the `Maintenance Sleep` entries). After a sleep, the database
+    container's clock is behind, and it is then stepped forward.
+  - A 60-second measurement compared PostgreSQL's `clock_timestamp()` with the test process's
+    steady clock. PostgreSQL's clock was stepped forward twice: by 2.255 s, and by 9 min 19.9 s.
+  - Leases are measured on PostgreSQL's wall clock, so a forward step expires them early. The
+    worker then behaved as designed: recovery requeued the job, the heartbeat reported the lease
+    lost, and the second attempt succeeded.
+  - Two later full runs of every suite passed. The laptop slept 6 times during the first and
+    not at all during the second, at 23:08 UTC, which is the run the numbers above come from.
+  - This limit is now in the [spec](PROJECT_SPEC.md#7-reliability-contract-and-limits), and the
+    README says to run the integration tests on a machine that stays awake.
+
+### What changed and why
+
+**Problem.** After M10 the queue ran jobs, but the only way to see what it was doing was to read
+text logs and query the tables by hand. An operator needs answers to four questions:
+- Are workers keeping up, or is work piling up?
+- How often do attempts fail, and how do they end?
+- What happened to this one job?
+- How do I stop a job that should not run, or run a failed one again?
+
+**What was added.**
+- [`internal/metrics`](../internal/metrics/metrics.go): counters, histograms, and gauges read at
+  scrape time, written in the Prometheus text format.
+- [`internal/worker/metrics.go`](../internal/worker/metrics.go): what a worker counts.
+  [`internal/api/metrics.go`](../internal/api/metrics.go): queue depth.
+- [`internal/logging`](../internal/logging/logging.go): one JSON logger for every command, with
+  `QUEUEFLOW_LOG_LEVEL`.
+- [`internal/store/admin.go`](../internal/store/admin.go): `Stats`, `Cancel`, and `Retry`.
+- [Migration 00004](../migrations/00004_retry_lineage.sql): the `retry_of` column and its unique
+  index.
+- [`internal/cli`](../internal/cli/cli.go) and [`cmd/queueflow`](../cmd/queueflow/main.go): the
+  command.
+- `Claim` now returns how long each job waited, and `GET /v1/jobs/{id}` returns `retry_of` and
+  `retried_as`.
+
+**Decisions and alternatives.**
+
+- **The metrics format is written by hand, with no `client_golang`.** The project's rule is to
+  add a dependency only for a current need. QueueFlow needs counters, histograms, and gauges in
+  one text format, which is about 400 lines.
+  - `client_golang` would add its own dependencies to every binary, and features this project
+    does not use: process and Go runtime collectors, protobuf output, summaries, exemplars.
+  - The risk of writing a format by hand is getting it subtly wrong. So the tests do not only
+    compare text. They parse the output with Prometheus's own parser and compare the values. That
+    parser is imported only by tests.
+  - What is lost: the standard `go_` and `process_` metrics, and OpenMetrics output.
+
+- **Every label takes its values from a fixed set.** A time series exists for each combination of
+  label values, and a metrics server keeps every series in memory. A label holding a job ID would
+  create a series per job.
+  - The worker's labels are its one queue, the catalog's kinds, six outcomes, and two recovery
+    results.
+  - A kind comes from a stored job, so it is not trusted as a label. A kind the catalog lacks is
+    counted as `other`.
+  - Job IDs, worker IDs, and error text go to logs, where each line is paid for once.
+
+- **Every worker series is created at zero at startup.** A counter that first appears with its
+  first event has no earlier zero, so a rate over it misses that first event, and an alert on it
+  cannot tell "no failures" from "no data". It also makes the bounded-labels claim testable: the
+  set of series must be identical before and after any workload.
+
+- **Workers report their own work, and the API reports queue depth.** Counters and histograms
+  describe what one process did, so each worker serves its own, and Prometheus adds them up.
+  Queue depth describes the database. If every worker reported it, the same number would be
+  scraped once per worker.
+  - The API reads it from PostgreSQL at each scrape. A cached value would be wrong whenever the
+    cache was older than the scrape, and a scrape happens only every few seconds.
+  - The cost is one `GROUP BY` over `jobs` per scrape. See Limits.
+
+- **A failing collector fails the whole scrape.** If the API cannot read PostgreSQL, `/metrics`
+  returns `500`. Serving the page without the queue depth would look like an empty queue, and
+  Prometheus would record nothing as wrong. A failed scrape sets `up` to 0, which is alertable.
+
+- **A worker serves metrics only when given an address.** Several workers often share a host, and
+  they cannot share a default port. A worker with no address set serves nothing. A busy or
+  invalid address stops the worker at startup, before it claims a job.
+
+- **Wait time is measured by PostgreSQL, in the claim statement.** It is the database's clock
+  minus the job's `next_run_at`, in the statement that claims the job. Both times come from one
+  clock, so a worker whose clock is wrong cannot distort it.
+  - It counts from when the job became due, not from when it was created. A job scheduled for
+    tomorrow has not been waiting on workers for a day.
+  - Measuring in the worker, as "now minus `created_at`", was rejected for both reasons.
+
+- **A finished attempt is logged at info level.** M10 logged a success at debug level, so at the
+  default level a job that succeeded left no line. The exit check asks for a job that can be
+  traced, so every finished attempt now leaves one line. The cost is one line per attempt, and
+  `QUEUEFLOW_LOG_LEVEL=warn` turns it off.
+
+- **Retry adds a new job. It does not reopen the old one.** Since M07 the rule has been that
+  `succeeded`, `dead`, and `cancelled` never change, and a database trigger enforces it.
+  - Reopening a dead job would mean relaxing that trigger, and deciding what to do with its
+    attempt count, which has reached `max_attempts`. Resetting the count would break the rule
+    that attempt numbers are unique per job. Raising the limit would let a job exceed the
+    documented maximum of 10.
+  - A copy keeps the failed job and its attempts as a record, starts a clean attempt count, and
+    needs no new state transition. `retry_of` links the two, and the API and CLI show the link
+    from both ends.
+  - The copy does not take the idempotency key. Keys are unique per queue, and the source job
+    still owns its key, so a client that resubmits still gets the source job.
+
+- **One retry per job, enforced by a unique index.** Two operators who retry the same dead job
+  want one new job, not two. `INSERT ... ON CONFLICT (retry_of) DO NOTHING` lets the database
+  resolve it, as M08 does for idempotency keys. The loser is given the winner's copy. A
+  check-then-insert query would let both pass the check.
+
+- **Cancel locks the row, then changes it only if it is still queued.** A claim takes the same
+  row lock, with `SKIP LOCKED`. Whichever gets the lock first wins. A cancel that comes second
+  sees `running` and is refused. A claim that comes second skips the locked row and, after the
+  cancel commits, no longer finds it queued.
+  - Cancelling a running job is not supported. It would need the worker to notice and stop the
+    handler, which the spec lists as out of scope.
+
+- **The CLI talks to PostgreSQL, not to the HTTP API.** An operator's tool must work when the API
+  is down, and `migrate` has to work before the API can start at all. It calls the same store
+  operations as the API, and `enqueue` applies the same validation, including the catalog.
+  - Cancel and retry are not in the HTTP API. It has no authentication, and both act on other
+    clients' jobs.
+  - Results go to standard output and everything else to standard error. Exit status 2 means the
+    command line was wrong and nothing was attempted, so a script can tell a typo from a failure.
+
+**Failure modes handled**
+
+| Situation | What happens | Shown by |
+| --- | --- | --- |
+| A job has a kind the worker does not know | It is counted under `kind="other"`. No series is added | `TestAJobCanBeFollowedThroughLogsAttemptsAndMetrics`, `TestKindLabelIsLimitedToTheCatalog` |
+| The API cannot read PostgreSQL during a scrape | `500`, with no partial page | `TestAPIMetricsReportQueueDepthFromPostgreSQL` |
+| A label value holds a quote, a backslash, or a newline | It is escaped, and Prometheus's parser reads the original back | `TestLabelValuesAndHelpAreEscaped` |
+| The metrics address is busy, or the log level is unknown | The worker exits at startup, names the setting, and claims nothing | `TestWorkerProcessRejectsBadObservabilitySettings` |
+| A worker's job is taken back after its lease expires | Counted as a recovered lease, not as an attempt the worker finished | `TestWorkerCountsRecoveredLeases` |
+| A cancel and a claim race for one job | Exactly one wins, and the other is told | `TestCancelAndClaimNeverBothWin` |
+| Cancel of a running or finished job | Refused, nothing changes, and the running job's worker can still finish it | `TestCancelRefusesAJobThatIsNotQueued` |
+| Two retries of one job at once | One copy; every caller gets its ID | `TestConcurrentRetriesCreateOneCopy` |
+| Retry of a job that has an idempotency key | The copy has no key, and the source still answers for it | `TestRetryRunsADeadJobAgainAsALinkedCopy` |
+| Retry of a job that is queued, running, or succeeded | Refused, and no job is added | `TestRetryAcceptsOnlyDeadAndCancelledJobs` |
+| The command runs against an older schema | Refused, with the command to run | `TestCLIMigrateBringsASchemaUpToDate` |
+| A wrong command line | Exit status 2 before any connection is made | `TestUsageErrorsExitTwoBeforeConnecting` |
+| `queueflow enqueue` repeated with the same key | The first job's ID, and nothing is added | `TestCLIEnqueueAddsTheJobItDescribes` |
+
+**Limits.**
+- `Stats` and the queue depth metric count every row of `jobs` on each call. There is no
+  retention yet, so the table only grows. M12 can measure the cost, and M13's retention job
+  bounds it.
+- Queue depth has five series per queue. A job's queue name is chosen by whoever submits it, so
+  a client that invents queue names adds series. Workers are not affected: each serves one queue.
+- Counters live in a worker's memory and restart at zero with it, which Prometheus expects.
+  Recovered leases are counted by whichever worker recovered them.
+- The API has no metrics for its own requests. Its request log has them.
+- Histogram buckets are fixed, from 1 ms to 300 s. A longer handler lands in the last bucket.
+- A retry's wait time counts from the end of its backoff, not from the failure.
+- `-delay` cannot be combined with `-key`, and `retry` cannot change the payload.
+- Anyone with the database's credentials can run every `queueflow` command.
+- Leases follow PostgreSQL's wall clock. A forward step expires them early, as found above.
+- Hosted CI has not run this commit yet. It runs on the next push.
+
+**Interview questions you should be able to answer**
+
+1. *Why is there no job ID label on your metrics, and what about the kind label?*
+   - Each distinct combination of label values is its own time series, kept in memory by the
+     metrics server. A job ID label would create one series per job, without limit.
+   - Labels answer aggregate questions, such as the failure rate per kind. Logs answer questions
+     about one job, and the job ID is in every log line.
+   - A kind is read from a stored job, so it is only used as a label if the worker's catalog has
+     it. Anything else is counted as `other`. A test compares the set of series before and after
+     jobs run: 113 both times.
+2. *Why does `retry` create a new job instead of moving the dead job back to `queued`?*
+   - Finished jobs are final, and a database trigger enforces that. Reopening one needs a new
+     transition, and a decision about an attempt count that has already reached its limit.
+   - A copy keeps the failed job's attempts as a record and starts a clean count. `retry_of`
+     links them.
+   - A unique index on `retry_of` makes concurrent retries produce one copy, and the copy leaves
+     the idempotency key with the original, so resubmitting with that key still finds it.
+3. *A cancel and a worker's claim reach the same queued job at the same moment. What happens?*
+   - Both need the job's row lock. The claim uses `FOR UPDATE SKIP LOCKED`, and the cancel uses
+     `FOR UPDATE` and then updates only if the status is still `queued`.
+   - If the cancel locks first, the claim skips the row. After the cancel commits, the job is
+     `cancelled` and no claim matches it.
+   - If the claim locks first, the cancel waits, then sees `running` and is refused with an error
+     that names the status. The job is never both claimed and cancelled, and a test with 300
+     jobs and 8 goroutines checks that.
+
+### Reproduce
+
+```sh
+set -a; . ./.env; set +a
+export QUEUEFLOW_TEST_DATABASE_URL="$DATABASE_URL"
+gofmt -l . && go vet ./... && go vet -tags=integration ./... && go build ./...
+go test -race -count=1 ./...
+go test -race -tags=integration -count=1 -timeout=4m ./tests/integration/...
+go test -tags=integration -count=1 -v -run 'TestAJobCanBeFollowed|TestCancelAndClaimNeverBothWin' ./tests/integration/...
+```
+
+The last command prints the series count and the claimed and cancelled split for that run.

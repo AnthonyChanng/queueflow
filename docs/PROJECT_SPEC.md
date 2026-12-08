@@ -1,6 +1,6 @@
 # QueueFlow project specification
 
-Status: M00–M02 and M07–M10 are implemented. The Go policy package, the PostgreSQL schema and migrations, the store's enqueue, claim, complete, fail, heartbeat, release, and recovery operations, the HTTP API, and the worker pass unit and real-PostgreSQL integration tests, including a test that kills a worker process. Metrics, the admin CLI (M11), and benchmarks (M12) are not implemented yet. This document describes the intended system, not guarantees already demonstrated. See [ROADMAP.md](ROADMAP.md) for delivery and verification gates and [AGENTS.md](../AGENTS.md) for development conventions.
+Status: M00–M02 and M07–M11 are implemented. The Go policy package, the PostgreSQL schema and migrations, the store's enqueue, claim, complete, fail, heartbeat, release, recovery, cancel, and retry operations, the HTTP API, the worker, the metrics, and the `queueflow` command pass unit and real-PostgreSQL integration tests, including a test that kills a worker process. Benchmarks and chaos tests (M12) are not implemented yet, so no performance number exists. This document describes the intended system, not guarantees already demonstrated. See [ROADMAP.md](ROADMAP.md) for delivery and verification gates and [AGENTS.md](../AGENTS.md) for development conventions.
 
 **Design change, 2026-12-08:** QueueFlow is now PostgreSQL-only. The earlier design delivered jobs through Redis Streams, with a transactional outbox and a dispatcher. Workers now claim jobs directly from PostgreSQL with `FOR UPDATE SKIP LOCKED`. One authoritative store removes the dual-write and transport-loss problems the outbox and reconciler existed to solve. The trade-off is that PostgreSQL carries all queue traffic, and that cost must be measured (M12). The lease, attempt, and conditional-finalization rules below are unchanged from the earlier design.
 
@@ -57,8 +57,9 @@ flowchart LR
 | `internal/jobs` | Domain types, validation, and retry policy, independent of storage. |
 | Worker pool | Bounded claiming and execution, heartbeats, handler invocation, graceful shutdown. |
 | Reaper | Closes expired attempts and retries or kills their jobs. Any worker may run it; an advisory lock keeps one sweep at a time. |
-| HTTP API (M09) | HTTP validation and submission/status endpoints over the same store operations. |
-| CLI (M11) | `enqueue`, `stats`, `inspect`, `retry`, `cancel`, `migrate`. |
+| HTTP API (M09) | HTTP validation and submission/status endpoints over the same store operations. It also serves queue depth at `/metrics` (M11). |
+| CLI (M11) | `queueflow enqueue`, `stats`, `inspect`, `retry`, `cancel`, and `migrate`, over the same store operations. It connects to PostgreSQL directly. |
+| `internal/metrics` (M11) | Counters, histograms, and scrape-time gauges, written in the Prometheus text format. It knows nothing about jobs. |
 
 Use the standard library (`net/http`, `context`, `encoding/json`, `log/slog`) and `pgx/v5`, with Goose for migrations. Add a dependency only for a current need and explain it. Planned structure; create directories only when they acquire real code:
 
@@ -68,6 +69,9 @@ internal/jobs                              domain types, validation, retry polic
 internal/store                             PostgreSQL queries and transaction boundaries
 internal/worker                            claim loop, heartbeats, lease recovery, shutdown
 internal/api                               HTTP transport (M09)
+internal/cli                               the queueflow command (M11)
+internal/metrics                           metric types and the Prometheus text format (M11)
+internal/logging                           the JSON logger every command uses (M11)
 migrations                                 ordered SQL schema changes
 tests/integration                          real PostgreSQL and process-failure tests
 docs                                       specifications, results, operating notes
@@ -110,10 +114,11 @@ A handler must propagate its context to I/O and check cancellation in CPU loops.
 | Endpoint | Contract |
 | --- | --- |
 | `POST /v1/jobs` | Body: `{"kind", "payload", "queue"?, "priority"?, "run_at"?, "max_attempts"?}`, plus an optional `Idempotency-Key` header. Returns `202 Accepted` with `{"job_id", "status"}` and a `Location` header, only after the job commits. A matching idempotent replay returns `200 OK` with the job's current status. |
-| `GET /v1/jobs/{id}` | Queue, kind, state, priority, attempt count and limit, next run time, created, updated and finished times, the result when successful, and the last error. Unknown or malformed ID: `404`. |
+| `GET /v1/jobs/{id}` | Queue, kind, state, priority, attempt count and limit, next run time, created, updated and finished times, the result when successful, and the last error. A job that was retried has `retried_as`, the ID of the job that replaced it, and that job has `retry_of` (M11). Unknown or malformed ID: `404`. |
 | `GET /v1/jobs/{id}/attempts` | Attempts in order, with status, worker ID, error class, code and summary, and times. There are at most ten, so no pagination. Unknown job: `404`. |
 | `GET /healthz` | `200` while the process serves. It does not check PostgreSQL, because a database outage should take an instance out of rotation, not restart it. |
 | `GET /readyz` | `200` when PostgreSQL answers within 2 seconds and has every migration the binary embeds; otherwise `503`. |
+| `GET /metrics` | Queue depth by queue and state in the Prometheus text format, read from PostgreSQL for each request (M11). `500`, with no metrics, when it cannot be read. See [section 8](#8-operations-observability-and-retention). |
 
 **Request rules:**
 - `Content-Type` must be `application/json`, or the response is `415`.
@@ -137,11 +142,24 @@ A handler must propagate its context to I/O and check cancellation in CPU loops.
 
 A lost response, or a `500`, may still mean the job exists, so clients retry with the same idempotency key, not a fresh one.
 
+### Operator actions (M11)
+
+`Store.Cancel`, `Store.Retry`, and `Store.Stats` are what the `queueflow` command calls. The HTTP API does not expose cancel or retry: it has no authentication, and both change other clients' jobs.
+
+- **Cancel** moves a `queued` job to `cancelled`, including a job waiting out its backoff after a failed attempt. A running or finished job is refused with `ErrNotCancellable`, and the error names its status. Cancelling a running job stays out of scope (section 1).
+  - The statement locks the job's row, then updates it only if it is still `queued`. A claim and a cancel that race are serialized by that lock: exactly one wins, and the loser is told.
+- **Retry** runs a `dead` or `cancelled` job again by inserting a copy: the same queue, kind, payload, priority, and `max_attempts`, zero attempts, due now. Other states are refused with `ErrNotRetryable`.
+  - The finished job is not modified, so invariant 5 (terminal jobs never become runnable again) holds and its attempts stay on record.
+  - The copy's `retry_of` column holds the source's ID. A unique partial index on `retry_of` allows one retry per job. A second request, or a concurrent one, returns the existing copy (`Existing`). To run the work a third time, retry the copy.
+  - The copy has no idempotency key. The source keeps its key, so a client that resubmits with it still gets the source job, and the key's uniqueness is not disturbed.
+  - A retry notifies listening workers when the store is configured to notify.
+- **Stats** counts each queue's jobs by state in one query, plus how many queued jobs are due and how long the oldest due job has waited. It reads every row of `jobs`; see the limits in [results.md](results.md).
+
 ## 5. Durable state and invariants
 
 | Table | Required data and constraints |
 | --- | --- |
-| `jobs` | ID, queue, kind, immutable payload, status, priority, attempts, max attempts, scheduling generation, next run time, lease token and expiry, result, last error, nullable unique idempotency key, request fingerprint and version, created, updated, and finished times. `0 <= attempts <= max_attempts`, `1 <= max_attempts <= 10`. |
+| `jobs` | ID, queue, kind, immutable payload, status, priority, attempts, max attempts, scheduling generation, next run time, lease token and expiry, result, last error, nullable unique idempotency key, request fingerprint and version, created, updated, and finished times, and `retry_of`, the nullable and unique ID of the job this one retries (M11). `0 <= attempts <= max_attempts`, `1 <= max_attempts <= 10`. |
 | `job_attempts` | Job ID, attempt number, scheduling generation, lease token, worker ID, status, error class/code/summary, start and finish times. Primary key `(job_id, attempt_number)`. |
 
 Job states: `queued`, `running`, `succeeded`, `dead`, and `cancelled`. A delayed retry stays `queued` with a future `next_run_at`. Attempt states: `running`, `succeeded`, `failed`, `timed_out`, and `lease_expired`; the error class (retryable or permanent) is recorded separately. An attempt begins when its claim commits, even if the worker dies before calling the handler.
@@ -232,6 +250,7 @@ These are targets for the complete local release. Each applies only after the ma
 | Schedule safety | A job is never claimed before its `next_run_at`. It may run later. |
 | Ordering | Best effort by priority, then due time. No FIFO completion or cross-job ordering guarantee. |
 | Availability | Workers scale horizontally. One PostgreSQL instance is still a single dependency; local containers provide no failover. |
+| Clock | Leases are measured on PostgreSQL's wall clock (`clock_timestamp()`). If that clock is stepped forward, leases expire early and running jobs are recovered and run again, which at-least-once allows. If it is stepped back, recovery of a crashed worker's job is delayed by the size of the step. |
 
 Example of the unavoidable window: a worker sends an email, then crashes before recording success. Recovery may send it again. The destination must deduplicate using a stable effect key, such as one derived from the job ID. A UUID lease token protects QueueFlow's own conditional writes; it is not an ordered fencing token that external systems understand.
 
@@ -239,7 +258,25 @@ Example of the unavoidable window: a worker sends an email, then crashes before 
 
 Configuration comes from validated environment variables with documented defaults and no committed real credentials. PostgreSQL listens on loopback only (default `127.0.0.1:5433`). Authentication, TLS, authorization, quotas, and a secrets strategy are prerequisites for any deployment outside this trusted local scope.
 
-Log with `log/slog`, including job ID, attempt, and worker ID. Do not log full payloads, credentials, or unbounded errors. M11 adds metrics: queue depth by state, jobs processed by outcome, enqueue-to-start and handler-duration histograms, and claim batch size. Use bounded labels such as queue, kind, and outcome; job IDs and error strings belong in logs. Exposing metrics in Prometheus format either adds `client_golang`, against the minimal-dependency rule, or hand-writes the text format. Decide in M11.
+**Logs.** Every command logs JSON lines with `log/slog`, at the level in `QUEUEFLOW_LOG_LEVEL` (default `info`), with times in UTC. A worker logs one line per finished attempt, with the job ID, kind, attempt number, worker ID, queue, and duration. The API logs each accepted job with its ID. Do not log full payloads, results, credentials, or unbounded errors.
+
+**Metrics (M11).** The format is the Prometheus text format, version 0.0.4, written by `internal/metrics`. `client_golang` was not added: the format for counters, gauges, and histograms is small, and the tests check the output with Prometheus's own parser, which is a test-only dependency.
+
+| Metric | Labels | Served by |
+| --- | --- | --- |
+| `queueflow_jobs_processed_total` | `queue`, `kind`, `outcome` | worker |
+| `queueflow_job_wait_seconds` (histogram) | `queue` | worker |
+| `queueflow_handler_duration_seconds` (histogram) | `queue`, `kind` | worker |
+| `queueflow_claim_batch_size` (histogram) | `queue` | worker |
+| `queueflow_leases_recovered_total` | `result` | worker |
+| `queueflow_queue_jobs` (gauge) | `queue`, `state` | API |
+
+- **Bounded labels.** Every label takes its values from a fixed set: the worker's one queue, the catalog's kinds plus `other` for any kind the catalog lacks, six outcomes, two recovery results, and five states. Job IDs, worker IDs, and error text belong in logs. Every worker series is created at zero at startup, so the set of series never changes while the worker runs.
+- **Outcomes** are `succeeded`, `retried`, `dead`, `released`, `lease_lost`, and `error`. A job that fails twice and then succeeds counts three attempts.
+- **Wait time** is measured in the claim statement, as PostgreSQL's clock minus the job's `next_run_at`. For a job with no delay it is the enqueue-to-start time. For a retry it is the time since the backoff ended.
+- **Queue depth** describes the database, not a process, so the API reports it and each worker reports only its own activity. The API reads it at each scrape. `queueflow_queue_jobs` has one series per state for every queue that has a job, so a queue name that clients choose freely adds series. Queue names are for operators to choose, not end users.
+- **Failure.** If a collector fails, the whole scrape fails with `500`. A page that silently lacked a metric would read as a zero.
+- **Where they are served.** The API serves `GET /metrics` on its own listener. A worker serves it only when `QUEUEFLOW_METRICS_ADDR` is set, because several workers on one host cannot share a default port. Neither has authentication.
 
 The local release keeps all job and attempt history. Before sustained operation, add a tested retention policy that deletes succeeded jobs in batches. That policy must state what happens to idempotency keys of deleted jobs.
 
@@ -262,5 +299,9 @@ Use real PostgreSQL for concurrency and recovery tests; mocks and SQLite cannot 
 | Stale worker finishes after takeover | Its update affects nothing; the newer attempt's state survives. |
 | SIGTERM | Draining is bounded; unfinished jobs return to `queued`. |
 | Repeated `kill -9` of worker processes | Every job reaches `succeeded`; every extra run is explained by a kill (M12). |
+| A flaky job, traced (M11) | The job's ID finds its log lines; their attempt numbers and worker ID match its attempt rows; the counters show its retries and its success. |
+| Metric labels (M11) | The set of series is the same before and after jobs run, including a job of an unknown kind. |
+| Cancel races a claim (M11) | Each job is claimed or cancelled, never both, and each caller is told which. |
+| Concurrent retries of one job (M11) | One copy exists; every caller gets its ID. |
 
 Benchmark only after these gates pass. Report workload, worker and batch configuration, hardware, software versions, how PostgreSQL was hosted, throughput, p50/p95/p99 latency, and failures. Run each configuration three times and report the median and range. No throughput number is valid until it has been measured.

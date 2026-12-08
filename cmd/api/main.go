@@ -1,14 +1,14 @@
-// Command api serves QueueFlow's HTTP API. It reads DATABASE_URL,
-// QUEUEFLOW_HTTP_ADDR (default 127.0.0.1:8080), and QUEUEFLOW_NOTIFY (default
-// true: each new job notifies listening workers). It stops gracefully on SIGINT
-// or SIGTERM.
+// Command api serves QueueFlow's HTTP API, including GET /metrics with the number
+// of jobs in each state. It reads DATABASE_URL, QUEUEFLOW_HTTP_ADDR (default
+// 127.0.0.1:8080), QUEUEFLOW_NOTIFY (default true: each new job notifies
+// listening workers), and QUEUEFLOW_LOG_LEVEL (default info). It stops
+// gracefully on SIGINT or SIGTERM.
 package main
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -19,6 +19,8 @@ import (
 	"github.com/anthonychanng/queueflow/internal/api"
 	"github.com/anthonychanng/queueflow/internal/catalog"
 	"github.com/anthonychanng/queueflow/internal/jobs"
+	"github.com/anthonychanng/queueflow/internal/logging"
+	"github.com/anthonychanng/queueflow/internal/metrics"
 	"github.com/anthonychanng/queueflow/internal/store"
 )
 
@@ -34,7 +36,10 @@ func main() {
 func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	logger, err := logging.New(os.Stderr, os.Getenv("QUEUEFLOW_LOG_LEVEL"))
+	if err != nil {
+		return fmt.Errorf("QUEUEFLOW_LOG_LEVEL: %w", err)
+	}
 	addr := os.Getenv("QUEUEFLOW_HTTP_ADDR")
 	if addr == "" {
 		addr = "127.0.0.1:8080"
@@ -57,9 +62,12 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	reg := metrics.NewRegistry()
+	api.RegisterQueueDepth(reg, s)
 	server := &http.Server{
-		Addr:              addr,
-		Handler:           api.New(s, catalog.Default(), api.PostgresReady(pool), logger),
+		Addr: addr,
+		Handler: api.New(s, catalog.Default(), api.PostgresReady(pool), logger,
+			api.WithMetrics(reg.Handler(logger))),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,

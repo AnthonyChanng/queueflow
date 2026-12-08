@@ -53,6 +53,10 @@ type ClaimedJob struct {
 	Attempt        int
 	MaxAttempts    int
 	LeaseExpiresAt time.Time
+	// Waited is how long the job had been due when this claim took it: from its
+	// next_run_at to the claim, both read from PostgreSQL's clock. For a job
+	// enqueued to run at once, that is the time from enqueue to claim.
+	Waited time.Duration
 }
 
 // One statement claims the batch, so the select, the update, and the attempt rows
@@ -63,7 +67,8 @@ type ClaimedJob struct {
 //     evaluate exactly once.
 //   - claimed moves those rows to running, counts the attempt, and assigns a fresh
 //     lease token. A running row is never claimed, even with an expired lease;
-//     recovery closes that attempt first.
+//     recovery closes that attempt first. It also measures how long each job
+//     waited, in the database, so no second clock is involved.
 //   - recorded inserts the matching running attempt rows. PostgreSQL runs a
 //     data-modifying CTE to completion even though no other part reads it.
 const claimSQL = `
@@ -87,13 +92,15 @@ WITH picked AS MATERIALIZED (
     FROM picked
     WHERE j.id = picked.id
     RETURNING j.id, j.kind, j.payload, j.priority, j.next_run_at, j.attempts, j.max_attempts,
-              j.scheduling_generation, j.lease_token, j.lease_expires_at
+              j.scheduling_generation, j.lease_token, j.lease_expires_at,
+              extract(epoch FROM clock_timestamp() - j.next_run_at)::float8 AS waited_seconds
 ), recorded AS (
     INSERT INTO job_attempts (job_id, attempt_number, scheduling_generation, lease_token, worker_id, status)
     SELECT id, attempts, scheduling_generation, lease_token, $4, 'running'
     FROM claimed
 )
-SELECT id::text, kind, payload::text, attempts, max_attempts, lease_token::text, lease_expires_at
+SELECT id::text, kind, payload::text, attempts, max_attempts, lease_token::text, lease_expires_at,
+       waited_seconds
 FROM claimed
 ORDER BY priority DESC, next_run_at, id`
 
@@ -116,8 +123,12 @@ func (s *Store) Claim(ctx context.Context, req ClaimRequest) ([]ClaimedJob, erro
 	claimed, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (ClaimedJob, error) {
 		var job ClaimedJob
 		var payload string
-		err := row.Scan(&job.JobID, &job.Kind, &payload, &job.Attempt, &job.MaxAttempts, &job.Token, &job.LeaseExpiresAt)
+		var waited float64
+		err := row.Scan(&job.JobID, &job.Kind, &payload, &job.Attempt, &job.MaxAttempts, &job.Token,
+			&job.LeaseExpiresAt, &waited)
 		job.Payload = json.RawMessage(payload)
+		// A claim only takes due jobs, so this is never negative in practice.
+		job.Waited = time.Duration(max(waited, 0) * float64(time.Second))
 		return job, err
 	})
 	if err != nil {

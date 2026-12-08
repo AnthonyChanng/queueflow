@@ -31,18 +31,34 @@ type server struct {
 	catalog catalog.Catalog
 	ready   func(context.Context) error
 	log     *slog.Logger
+	metrics http.Handler // nil: no /metrics route
+}
+
+// Option configures the API handler.
+type Option func(*server)
+
+// WithMetrics serves h at GET /metrics. Like the rest of the API it has no
+// authentication, so the listener must stay on a trusted interface.
+func WithMetrics(h http.Handler) Option {
+	return func(s *server) { s.metrics = h }
 }
 
 // New returns the API handler. ready reports whether the service can take
 // traffic; PostgresReady is the usual choice.
-func New(s *store.Store, c catalog.Catalog, ready func(context.Context) error, log *slog.Logger) http.Handler {
+func New(s *store.Store, c catalog.Catalog, ready func(context.Context) error, log *slog.Logger, opts ...Option) http.Handler {
 	srv := &server{store: s, catalog: c, ready: ready, log: log}
+	for _, opt := range opts {
+		opt(srv)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/jobs", srv.submit)
 	mux.HandleFunc("GET /v1/jobs/{id}", srv.getJob)
 	mux.HandleFunc("GET /v1/jobs/{id}/attempts", srv.getAttempts)
 	mux.HandleFunc("GET /healthz", srv.healthz)
 	mux.HandleFunc("GET /readyz", srv.readyz)
+	if srv.metrics != nil {
+		mux.Handle("GET /metrics", srv.metrics)
+	}
 	return srv.logRequests(mux)
 }
 
@@ -102,7 +118,8 @@ func (s *server) submit(w http.ResponseWriter, r *http.Request) {
 	// Generic limits first, so an oversized payload always gets 413, then the kind's
 	// own payload shape. The store normalizes again; that is cheap and keeps the
 	// store safe for callers that skip the API.
-	if _, err := sub.Normalize(); err != nil {
+	normalized, err := sub.Normalize()
+	if err != nil {
 		s.fail(w, r, submissionError(err), nil)
 		return
 	}
@@ -118,6 +135,10 @@ func (s *server) submit(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, submissionError(err), err)
 		return
 	}
+	// The first line of a job's trail through the logs. The worker's lines carry
+	// the same job_id.
+	s.log.Info("job enqueued", "job_id", enqueued.JobID, "queue", normalized.Queue, "kind", normalized.Kind,
+		"existing", enqueued.Existing)
 	w.Header().Set("Location", "/v1/jobs/"+enqueued.JobID)
 	if !enqueued.Existing {
 		writeJSON(w, http.StatusAccepted, submitResponse{enqueued.JobID, jobs.StatusQueued})
@@ -174,6 +195,8 @@ type jobResponse struct {
 	FinishedAt  *time.Time      `json:"finished_at,omitempty"`
 	Result      json.RawMessage `json:"result,omitempty"`
 	LastError   *string         `json:"last_error,omitempty"`
+	RetryOf     *string         `json:"retry_of,omitempty"`
+	RetriedAs   *string         `json:"retried_as,omitempty"`
 }
 
 func (s *server) getJob(w http.ResponseWriter, r *http.Request) {
@@ -192,7 +215,7 @@ func (s *server) getJob(w http.ResponseWriter, r *http.Request) {
 		JobID: job.ID, Queue: job.Queue, Kind: job.Kind, Status: job.Status, Priority: job.Priority,
 		Attempts: job.Attempts, MaxAttempts: job.MaxAttempts, NextRunAt: job.NextRunAt.UTC(),
 		CreatedAt: job.CreatedAt.UTC(), UpdatedAt: job.UpdatedAt.UTC(), FinishedAt: utc(job.FinishedAt),
-		Result: job.Result, LastError: job.LastError,
+		Result: job.Result, LastError: job.LastError, RetryOf: job.RetryOf, RetriedAs: job.RetriedAs,
 	})
 }
 

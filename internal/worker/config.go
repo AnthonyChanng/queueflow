@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/anthonychanng/queueflow/internal/jobs"
+	"github.com/anthonychanng/queueflow/internal/metrics"
 	"github.com/anthonychanng/queueflow/internal/store"
 )
 
@@ -62,6 +63,10 @@ type Config struct {
 	// store.WithNotify for them to be sent.
 	Notify bool
 	Logger *slog.Logger
+	// Metrics is where the worker registers its metrics. Nil means they are
+	// collected but never exposed. Workers in one process may share a registry;
+	// those on the same queue then add to the same series.
+	Metrics *metrics.Registry
 }
 
 func (c Config) withDefaults() (Config, error) {

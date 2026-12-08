@@ -41,8 +41,9 @@ type runningWorker struct {
 	err    error
 }
 
-// runWorker starts a worker with fast test timings unless cfg sets them. The
-// test's cleanup stops it before the database is dropped.
+// runWorker starts a worker with fast test timings unless cfg sets them, logging
+// to the test's output unless cfg has a logger. The test's cleanup stops it before
+// the database is dropped.
 func runWorker(t *testing.T, s *store.Store, c catalog.Catalog, cfg worker.Config) *runningWorker {
 	t.Helper()
 	if cfg.Lease == 0 {
@@ -57,7 +58,9 @@ func runWorker(t *testing.T, s *store.Store, c catalog.Catalog, cfg worker.Confi
 	if cfg.WorkerID == "" {
 		cfg.WorkerID = "worker-" + t.Name()
 	}
-	cfg.Logger = slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelDebug}))
+	if cfg.Logger == nil { // a test that reads the log supplies its own
+		cfg.Logger = slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
 	w, err := worker.New(s, c, cfg)
 	if err != nil {
 		t.Fatal(err)

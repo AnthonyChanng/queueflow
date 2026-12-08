@@ -30,6 +30,10 @@ type JobView struct {
 	FinishedAt  *time.Time
 	Result      json.RawMessage // set only for succeeded jobs that returned a result
 	LastError   *string
+	// RetryOf is the job this one was copied from by Retry. RetriedAs is the copy
+	// made of this job. Both are nil for a job never involved in a retry.
+	RetryOf   *string
+	RetriedAs *string
 }
 
 // AttemptView is one execution attempt, without its lease token.
@@ -52,10 +56,12 @@ func (s *Store) GetJob(ctx context.Context, id string) (JobView, error) {
 	var v JobView
 	var result *string
 	err := s.pool.QueryRow(ctx, `
-		SELECT id::text, queue, kind, status, priority, attempts, max_attempts, next_run_at,
-			created_at, updated_at, finished_at, result::text, last_error
-		FROM jobs WHERE id = $1`, id).Scan(&v.ID, &v.Queue, &v.Kind, &v.Status, &v.Priority, &v.Attempts,
-		&v.MaxAttempts, &v.NextRunAt, &v.CreatedAt, &v.UpdatedAt, &v.FinishedAt, &result, &v.LastError)
+		SELECT j.id::text, j.queue, j.kind, j.status, j.priority, j.attempts, j.max_attempts, j.next_run_at,
+			j.created_at, j.updated_at, j.finished_at, j.result::text, j.last_error, j.retry_of::text,
+			(SELECT r.id::text FROM jobs r WHERE r.retry_of = j.id)
+		FROM jobs j WHERE j.id = $1`, id).Scan(&v.ID, &v.Queue, &v.Kind, &v.Status, &v.Priority, &v.Attempts,
+		&v.MaxAttempts, &v.NextRunAt, &v.CreatedAt, &v.UpdatedAt, &v.FinishedAt, &result, &v.LastError,
+		&v.RetryOf, &v.RetriedAs)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return JobView{}, ErrNotFound
 	}

@@ -17,6 +17,7 @@ import (
 
 	"github.com/anthonychanng/queueflow/internal/catalog"
 	"github.com/anthonychanng/queueflow/internal/jobs"
+	"github.com/anthonychanng/queueflow/internal/metrics"
 	"github.com/anthonychanng/queueflow/internal/store"
 )
 
@@ -50,6 +51,7 @@ type Worker struct {
 	catalog catalog.Catalog
 	cfg     Config
 	log     *slog.Logger
+	metrics *instruments
 
 	slots    chan struct{} // one token per running handler
 	wake     chan struct{} // a pending reason to claim now; capacity 1
@@ -67,11 +69,17 @@ func New(s *store.Store, c catalog.Catalog, cfg Config) (*Worker, error) {
 	if err != nil {
 		return nil, err
 	}
+	reg := cfg.Metrics
+	if reg == nil {
+		// Nobody scrapes this one. It keeps the code below free of nil checks.
+		reg = metrics.NewRegistry()
+	}
 	return &Worker{
 		store:   s,
 		catalog: c,
 		cfg:     cfg,
 		log:     cfg.Logger.With("worker_id", cfg.WorkerID, "queue", cfg.Queue),
+		metrics: newInstruments(reg, cfg.Queue, c.Names()),
 		slots:   make(chan struct{}, cfg.Concurrency),
 		wake:    make(chan struct{}, 1),
 	}, nil
@@ -186,8 +194,11 @@ func (w *Worker) claimLoop(ctx, handlerCtx context.Context) {
 		}
 		if err != nil {
 			w.log.Error("claim failed", "error", err)
-		} else if len(claimed) == n {
-			continue
+		} else {
+			w.metrics.batch.Observe(float64(len(claimed)))
+			if len(claimed) == n {
+				continue
+			}
 		}
 		if !w.idle(ctx) {
 			return
@@ -257,6 +268,7 @@ func (w *Worker) signal() {
 
 // start runs one claimed job in its own goroutine, which owns one slot.
 func (w *Worker) start(handlerCtx context.Context, job store.ClaimedJob, claimSent time.Time) {
+	w.metrics.wait.Observe(job.Waited.Seconds())
 	w.running.Add(1)
 	w.inFlight.Add(1)
 	go func() {
@@ -297,12 +309,15 @@ func (w *Worker) execute(base context.Context, cj store.ClaimedJob, claimSent ti
 	// Stop the heartbeat before finalizing, so the two never race.
 	cancel(errFinished)
 	<-beating
-	log = log.With("duration_ms", time.Since(started).Milliseconds())
+	elapsed := time.Since(started)
+	w.metrics.duration.With(w.cfg.Queue, w.metrics.kindLabel(cj.Kind)).Observe(elapsed.Seconds())
+	log = log.With("duration_ms", elapsed.Milliseconds())
 
 	switch {
 	case err != nil && errors.Is(cause, errLeaseLost):
 		// Another worker may own the job now. Recovery records this attempt.
 		log.Warn("handler stopped after the lease was lost", "error", err)
+		w.metrics.finished(cj.Kind, OutcomeLeaseLost)
 	case panicked:
 		w.fail(log, cj, store.Failure{Class: jobs.ErrorRetryable, Code: CodePanic, Summary: err.Error()})
 	case err == nil:
@@ -384,8 +399,11 @@ func (w *Worker) complete(log *slog.Logger, cj store.ClaimedJob, result json.Raw
 		w.fail(log, cj, store.Failure{Class: jobs.ErrorPermanent, Code: CodeInvalidResult, Summary: err.Error()})
 		return
 	}
-	if w.finalizeErr(log, err) {
-		log.Debug("job succeeded")
+	if w.finalizeErr(log, cj, err) {
+		// One line per finished attempt, at the level failures use, so a job can be
+		// followed through the log from its first attempt to its last.
+		log.Info("job succeeded")
+		w.metrics.finished(cj.Kind, OutcomeSucceeded)
 	}
 }
 
@@ -393,12 +411,13 @@ func (w *Worker) fail(log *slog.Logger, cj store.ClaimedJob, failure store.Failu
 	ctx, cancel := finalizeContext()
 	defer cancel()
 	status, err := w.store.Fail(ctx, cj.Lease, failure)
-	if w.finalizeErr(log, err) {
-		level := slog.LevelInfo
+	if w.finalizeErr(log, cj, err) {
+		level, outcome := slog.LevelInfo, OutcomeRetried
 		if status == jobs.StatusDead {
-			level = slog.LevelWarn
+			level, outcome = slog.LevelWarn, OutcomeDead
 		}
 		log.Log(ctx, level, "attempt failed", "status", status, "class", failure.Class, "code", failure.Code, "error", failure.Summary)
+		w.metrics.finished(cj.Kind, outcome)
 	}
 }
 
@@ -406,22 +425,26 @@ func (w *Worker) release(log *slog.Logger, cj store.ClaimedJob, handlerErr error
 	ctx, cancel := finalizeContext()
 	defer cancel()
 	status, err := w.store.Release(ctx, cj.Lease, "stopped by worker shutdown: "+handlerErr.Error())
-	if w.finalizeErr(log, err) {
+	if w.finalizeErr(log, cj, err) {
 		log.Info("released job at shutdown", "status", status)
+		w.metrics.finished(cj.Kind, OutcomeReleased)
 	}
 }
 
-// finalizeErr logs a finalization error and reports whether there was none. After
-// any error the job stays running until its lease expires and recovery takes it,
-// so the job runs again: the at-least-once case handlers must tolerate.
-func (w *Worker) finalizeErr(log *slog.Logger, err error) bool {
+// finalizeErr logs and counts a finalization error and reports whether there was
+// none. After any error the job stays running until its lease expires and
+// recovery takes it, so the job runs again: the at-least-once case handlers must
+// tolerate.
+func (w *Worker) finalizeErr(log *slog.Logger, cj store.ClaimedJob, err error) bool {
 	switch {
 	case err == nil:
 		return true
 	case errors.Is(err, store.ErrLeaseLost):
 		log.Warn("lease lost before the outcome was recorded; another attempt will run", "error", err)
+		w.metrics.finished(cj.Kind, OutcomeLeaseLost)
 	default:
 		log.Error("could not record the outcome; the job will be retried after its lease expires", "error", err)
+		w.metrics.finished(cj.Kind, OutcomeError)
 	}
 	return false
 }
@@ -477,6 +500,8 @@ func (w *Worker) recoverLoop(ctx context.Context) {
 			}
 			if r.Total() > 0 {
 				w.log.Info("recovered expired leases", "requeued", r.Requeued, "dead", r.Killed)
+				w.metrics.requeued.Add(uint64(r.Requeued))
+				w.metrics.killed.Add(uint64(r.Killed))
 				w.signal()
 			}
 			if r.Total() < w.cfg.ReapBatch {

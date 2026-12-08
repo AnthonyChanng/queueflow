@@ -2,15 +2,16 @@
 
 This roadmap implements [PROJECT_SPEC.md](PROJECT_SPEC.md) in small, independently verifiable steps. Follow [AGENTS.md](../AGENTS.md) for conventions. Complete only the scope requested for a session.
 
-Status: **M00–M02 and M07–M10 complete; M11 is next.** The repository contains:
+Status: **M00–M02 and M07–M11 complete; M12 is next.** The repository contains:
 - the Go policy package;
 - the PostgreSQL Compose environment, schema, and migration command;
 - the store's enqueue (with per-queue idempotency), claim, complete, fail, heartbeat, release, and recovery operations, with transition triggers;
 - the HTTP API (`cmd/api`) and the shared job catalog;
 - the worker (`cmd/worker`), with heartbeats, lease recovery, graceful shutdown, and `LISTEN/NOTIFY` wake-ups;
+- Prometheus metrics from the workers and the API, JSON logs, and the `queueflow` command (`cmd/queueflow`);
 - unit and integration tests, and CI workflows.
 
-Metrics, the admin CLI, and benchmarks are not implemented yet. A milestone is complete only after its exit checks pass; record the evidence when updating this file.
+Benchmarks and chaos tests are not implemented yet. A milestone is complete only after its exit checks pass; record the evidence when updating this file.
 
 **Plan change, 2026-12-08.** QueueFlow became PostgreSQL-only: workers claim directly from PostgreSQL, with no Redis Streams, outbox, or dispatcher. The milestones now follow [QueueFlow_improvements.md](../QueueFlow_improvements.md) and keep its numbers. M03–M06 (outbox submission, HTTP API over Redis, Streams adapter, dispatcher) are retired. The HTTP API returns as M09. Every milestone ends with `go test -race ./...`, passing integration tests against real PostgreSQL, a commit, and an entry in [results.md](results.md) explaining what changed and why.
 
@@ -144,6 +145,21 @@ A `/metrics` endpoint: queue depth by state, jobs processed by outcome, enqueue-
 **Exit check:** a flaky job can be traced through logs and attempt history, metrics reflect retries and outcomes, and metric labels stay bounded as job count grows.
 
 **Learn:** useful observability and metric cardinality.
+
+**Decisions, 2026-12-08.**
+- The metrics format is written by hand in `internal/metrics`, with no `client_golang`. Prometheus's own parser checks it in tests.
+- `retry` adds a new job that copies a dead or cancelled one, linked by a new `retry_of` column (migration 00004). A finished job never changes.
+- The CLI connects to PostgreSQL directly and uses the store, not the HTTP API.
+
+[results.md](results.md#m11-observability-and-cli-2026-12-08) explains each.
+
+**Evidence (2026-12-08):** every check passed, with the integration suite run both with and without `-race`. Each exit check has an integration test against real PostgreSQL:
+- `TestAJobCanBeFollowedThroughLogsAttemptsAndMetrics` submits a `demo.flaky` job through the API. Its ID finds 4 log lines: the API's, then one per attempt. Their attempt numbers and worker ID match the 3 stored attempts, and the counters read 2 retried and 1 succeeded.
+- The same test compares the set of series before and after 5 attempts, one of them for a kind the worker does not know. Both sets have 113 series.
+- `TestWorkerProcessServesMetrics` scrapes the real `cmd/worker` binary, and `TestAPIMetricsReportQueueDepthFromPostgreSQL` reads queue depth from the API.
+- 7 tests run the `queueflow` commands against a real schema, one of them through the built binary.
+
+Fourteen bugs were injected one at a time, and each made its test fail.
 
 ## M12 — Benchmark and chaos harness
 
