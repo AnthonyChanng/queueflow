@@ -67,6 +67,11 @@ type Config struct {
 	// collected but never exposed. Workers in one process may share a registry;
 	// those on the same queue then add to the same series.
 	Metrics *metrics.Registry
+	// OnClaim, if set, is called after every claim that PostgreSQL answered, with
+	// how long the call took and how many jobs it returned. It runs on the claim
+	// loop, so it must return at once. The benchmark uses it to time claims
+	// exactly; the claim batch size histogram is the operator's view.
+	OnClaim func(elapsed time.Duration, jobs int)
 }
 
 func (c Config) withDefaults() (Config, error) {

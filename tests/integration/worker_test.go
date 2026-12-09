@@ -520,3 +520,51 @@ func TestWorkersShareAQueueWithoutDuplicates(t *testing.T) {
 		}
 	}
 }
+
+// OnClaim is how cmd/bench times claims. It is called once for every claim
+// PostgreSQL answered, with the number of jobs that claim returned, whether or
+// not there were any.
+func TestWorkerReportsEveryClaim(t *testing.T) {
+	base := newDatabase(t, true)
+	pool := widePool(t, base, 2)
+	s := newStore(t, pool, immediateRetry)
+	const kind, total = "test.noop", 5
+	for range total {
+		submit(t, s, kind, `{}`, 0)
+	}
+	var mu sync.Mutex
+	var withJobs, empty, claimed int
+	var shortest = time.Hour
+	noop := testKind(kind, func(context.Context, jobs.Job) (json.RawMessage, error) { return nil, nil })
+	runWorker(t, s, catalog.New(noop), worker.Config{Concurrency: 2, BatchSize: 2, OnClaim: func(elapsed time.Duration, n int) {
+		mu.Lock()
+		defer mu.Unlock()
+		if n > 0 {
+			withJobs++
+		} else {
+			empty++
+		}
+		claimed += n
+		shortest = min(shortest, elapsed)
+	}})
+
+	// The jobs are done, and the idle worker has polled at least once since.
+	eventually(t, 10*time.Second, "every job to succeed and an empty claim to be reported", func() bool {
+		var succeeded int
+		if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM jobs WHERE status = 'succeeded'`).Scan(&succeeded); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return succeeded == total && empty > 0
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	// Five jobs in claims of at most two is at least three claims.
+	if claimed != total || withJobs < 3 || withJobs > total {
+		t.Errorf("%d claims reported %d jobs, want %d jobs in 3 to %d claims", withJobs, claimed, total, total)
+	}
+	if shortest <= 0 {
+		t.Errorf("a claim was reported as taking %s", shortest)
+	}
+}

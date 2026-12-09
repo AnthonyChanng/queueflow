@@ -188,6 +188,9 @@ func (w *Worker) claimLoop(ctx, handlerCtx context.Context) {
 		// The lease starts when PostgreSQL runs the claim, which is after this.
 		sent := time.Now()
 		claimed, err := w.claim(ctx, n)
+		if err == nil && w.cfg.OnClaim != nil {
+			w.cfg.OnClaim(time.Since(sent), len(claimed))
+		}
 		w.releaseSlots(n - len(claimed))
 		for _, job := range claimed {
 			w.start(handlerCtx, job, sent)
