@@ -1,0 +1,59 @@
+Bugs injected one at a time into a copy of the code, to see whether the check at
+the end of a benchmark run catches them. Each case below was built with one
+change, run against the benchmark PostgreSQL on 2026-12-09, and the change was
+then undone. The first three cases are the unchanged code. "check" is the
+benchmark's own summary line, and "FAILED" lines are what its check reported.
+
+## control: unchanged code
+$ bench run -prefill -jobs 2000 -workers 2 -batch 10
+exit 0
+  check        2,000 succeeded; ran once 2,000, more than once 0, never 0; 2,000 attempts
+
+## control: unchanged code, chaos
+$ bench chaos -jobs 600 -workers 3 -concurrency 8 -min-ms 20 -max-ms 60 -kill-min 400ms -kill-max 800ms -lease 1s -poll 100ms -reap 250ms -seed 5 -timeout 20s
+exit 0
+  check        600 succeeded; ran once 592, more than once 8, never 0; 608 attempts
+
+## control: unchanged code, handlers longer than the lease
+$ bench chaos -jobs 64 -workers 4 -concurrency 16 -min-ms 1500 -max-ms 2000 -kill-min 10m -kill-max 10m -lease 1s -poll 100ms -reap 250ms -seed 5 -timeout 2m
+exit 0
+  check        64 succeeded; ran once 64, more than once 0, never 0; 64 attempts
+
+## the worker runs every handler twice
+$ bench run -prefill -jobs 2000 -workers 2 -batch 10
+exit 1
+  check        2,000 succeeded; ran once 0, more than once 2,000, never 0; 2,000 attempts
+  FAILED       2000 jobs ran more than once, and no worker was killed
+  bench run: the run failed its correctness check
+
+## the worker skips the handler for one job in 16 and still completes it
+$ bench run -prefill -jobs 2000 -workers 2 -batch 10
+exit 1
+  check        2,000 succeeded; ran once 1,857, more than once 0, never 143; 2,000 attempts
+  FAILED       143 jobs never ran
+  bench run: the run failed its correctness check
+
+## Complete reports success without writing it for one job in 16
+$ bench run -prefill -jobs 2000 -workers 2 -batch 10 -lease 1s -timeout 90s
+exit 1
+  check        1,869 succeeded; ran once 1,869, more than once 131, never 0; 2,262 attempts
+  FAILED       131 jobs ran more than once, and no worker was killed
+  FAILED       131 jobs did not end as succeeded
+  FAILED       the queue recorded 2262 attempts for 2000 jobs
+  FAILED       393 attempts did not succeed
+  bench run: the run failed its correctness check
+
+## lease recovery does nothing
+$ bench chaos -jobs 600 -workers 3 -concurrency 8 -min-ms 20 -max-ms 60 -kill-min 400ms -kill-max 800ms -lease 1s -poll 100ms -reap 250ms -seed 5 -timeout 20s
+exit 1
+  bench chaos: the chaos run did not finish in time: 0 jobs queued and 7 running
+
+## the worker never sends a heartbeat
+$ bench chaos -jobs 64 -workers 4 -concurrency 16 -min-ms 1500 -max-ms 2000 -kill-min 10m -kill-max 10m -lease 1s -poll 100ms -reap 250ms -seed 5 -timeout 2m
+exit 1
+  check        0 succeeded; ran once 0, more than once 64, never 0; 640 attempts
+  FAILED       64 jobs were lost: they did not end as succeeded
+  FAILED       640 attempts did not succeed and no kill explains them
+  FAILED       64 jobs ran more often than kills explain
+  bench chaos: the run failed its correctness check
+

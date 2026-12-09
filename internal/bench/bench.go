@@ -432,7 +432,11 @@ func Run(ctx context.Context, cfg Config, progress io.Writer) (Result, error) {
 			return res, err
 		}
 	}
-	if err := waitUntilDone(ctx, control, &returned, cfg.Jobs, workerErrs); err != nil {
+	unfinished := func(ctx context.Context) (queued, running int, err error) {
+		err = control.QueryRow(ctx, unfinishedSQL).Scan(&queued, &running)
+		return queued, running, err
+	}
+	if err := waitUntilDone(ctx, unfinished, &returned, cfg.Jobs, workerErrs, stallAfter); err != nil {
 		return res, err
 	}
 	watch.sampling(false)
@@ -502,33 +506,51 @@ func enqueueAll(ctx context.Context, s *store.Store, cfg Config) (worstLag time.
 	return time.Duration(lag.Load()), nil
 }
 
-// waitUntilDone returns once every handler run has returned and PostgreSQL has
-// no job left queued or running. The handler count avoids polling the database
-// while the measured work is going on.
-func waitUntilDone(ctx context.Context, pool *pgxpool.Pool, returned *atomic.Int64, jobs int, workerErrs <-chan error) error {
+// How long the count of finished handler runs may stand still before the
+// database is asked whether the run is over anyway.
+const stallAfter = 2 * time.Second
+
+// waitUntilDone returns once PostgreSQL has no job left queued or running.
+//
+// While handlers keep finishing it does not touch the database, so the wait adds
+// nothing to the measured work: it asks only once every handler run has returned.
+// If the count stops short of the number of jobs for as long as stall, it asks
+// anyway, and again after each further stall. A queue with nothing queued or
+// running has finished whatever the handlers say, and the check that follows
+// reports the jobs that did not run. Without this, a queue that completed a job
+// it never ran would hold the run until its timeout.
+func waitUntilDone(ctx context.Context, unfinished func(context.Context) (queued, running int, err error),
+	returned *atomic.Int64, jobs int, workerErrs <-chan error, stall time.Duration) error {
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
+	last, moved := int64(-1), time.Now()
 	for {
 		select {
 		case err := <-workerErrs:
 			return fmt.Errorf("a worker stopped during the run: %w", err)
 		case <-ctx.Done():
-			var queued, runningJobs int
-			_ = pool.QueryRow(context.WithoutCancel(ctx), unfinishedSQL).Scan(&queued, &runningJobs)
+			final, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			queued, running, _ := unfinished(final)
+			cancel()
 			return fmt.Errorf("the run did not finish in time: %d of %d handler runs returned, %d jobs queued and %d running in PostgreSQL",
-				returned.Load(), jobs, queued, runningJobs)
+				returned.Load(), jobs, queued, running)
 		case <-tick.C:
 		}
-		if returned.Load() < int64(jobs) {
+		n := returned.Load()
+		if n != last {
+			last, moved = n, time.Now()
+		}
+		if n < int64(jobs) && time.Since(moved) < stall {
 			continue
 		}
-		var queued, runningJobs int
-		if err := pool.QueryRow(ctx, unfinishedSQL).Scan(&queued, &runningJobs); err != nil {
+		queued, running, err := unfinished(ctx)
+		if err != nil {
 			continue // judged by the deadline above
 		}
-		if queued+runningJobs == 0 {
+		if queued+running == 0 {
 			return nil
 		}
+		moved = time.Now()
 	}
 }
 

@@ -2,16 +2,17 @@
 
 This roadmap implements [PROJECT_SPEC.md](PROJECT_SPEC.md) in small, independently verifiable steps. Follow [AGENTS.md](../AGENTS.md) for conventions. Complete only the scope requested for a session.
 
-Status: **M00–M02 and M07–M11 complete; M12 is next.** The repository contains:
+Status: **M00–M02 and M07–M12 complete. Only the optional M13 remains.** The repository contains:
 - the Go policy package;
 - the PostgreSQL Compose environment, schema, and migration command;
 - the store's enqueue (with per-queue idempotency), claim, complete, fail, heartbeat, release, and recovery operations, with transition triggers;
 - the HTTP API (`cmd/api`) and the shared job catalog;
 - the worker (`cmd/worker`), with heartbeats, lease recovery, graceful shutdown, and `LISTEN/NOTIFY` wake-ups;
 - Prometheus metrics from the workers and the API, JSON logs, and the `queueflow` command (`cmd/queueflow`);
+- the benchmark and chaos harness (`cmd/bench`), its saved results in `docs/bench/`, and the analysis in [benchmarks.md](benchmarks.md);
 - unit and integration tests, and CI workflows.
 
-Benchmarks and chaos tests are not implemented yet. A milestone is complete only after its exit checks pass; record the evidence when updating this file.
+A milestone is complete only after its exit checks pass; record the evidence when updating this file.
 
 **Plan change, 2026-12-08.** QueueFlow became PostgreSQL-only: workers claim directly from PostgreSQL, with no Redis Streams, outbox, or dispatcher. The milestones now follow [QueueFlow_improvements.md](../QueueFlow_improvements.md) and keep its numbers. M03–M06 (outbox submission, HTTP API over Redis, Streams adapter, dispatcher) are retired. The HTTP API returns as M09. Every milestone ends with `go test -race ./...`, passing integration tests against real PostgreSQL, a commit, and an entry in [results.md](results.md) explaining what changed and why.
 
@@ -172,6 +173,25 @@ Chaos: enqueue 50,000 jobs whose handler sleeps 50–200 ms, run 4 worker proces
 **Exit check:** another developer can reproduce each result from the recorded command, SHA, hardware, and PostgreSQL setup.
 
 **Learn:** load generation, latency distributions, fault injection, and evidence-backed claims.
+
+**Decisions, 2026-12-09.**
+- The benchmark runs real workers (`internal/worker`) in its own process, and the chaos run starts real worker processes and kills them with `SIGKILL`. Nothing is simulated except the handler's work.
+- Every run ends with a correctness check, and a run that fails it is not a result. The handler counts its own runs, so the check does not rest on the rows the queue wrote about itself.
+- Throughput and start latency come from timestamps PostgreSQL wrote, so no figure compares two clocks. A run during which a clock was stepped is thrown away and repeated.
+- Each result is one line of JSON that records the commit, the Go version, the PostgreSQL version and settings, and the container's CPU and memory limits, read from the running system.
+- PostgreSQL's CPU use is read from the container's own accounting, and what sessions wait for is sampled from `pg_stat_activity`, so the bottleneck analysis rests on measurements.
+- The flags are spelled the Go way, with one dash (`-jobs`, `-workers`, `-batch`, `-handler-ms`, `-notify`, `-prefill`). `flag` accepts two dashes as well.
+- Four experiments were added to the planned matrix, each to answer a question the matrix raised: commits that do not wait for the disk, a 20 ms handler, the same handlers in fewer workers, and notify off and on by turns.
+
+[results.md](results.md#m12-benchmark-and-chaos-harness-2026-12-09) explains each.
+
+**Evidence (2026-12-09):** 139 runs, 2,718,480 jobs, at commit `9842d1b`. Every run passed its check and none saw a clock step. [benchmarks.md](benchmarks.md) has every table.
+- **Reproducible.** [`scripts/bench.sh`](../scripts/bench.sh) holds the command behind every table, and [benchmarks.md](benchmarks.md#what-it-was-measured-on) records the commit, the hardware, Docker's limits, and the PostgreSQL settings. The `postgres-bench` service in `compose.yaml` fixes the container at 4 CPUs and 2 GiB.
+- **Matrix.** Workers 1, 4, 16, 32 × batch 1, 10 × notify off, on, three runs each: 48 runs. The best setup, 4 workers with batch 10, drained 3,170 jobs/s (2,988 to 3,215). 32 workers were slower than one.
+- **Latency.** At 100 jobs/s, start latency was 0.84 ms at p50 and 33 ms at p99 with `LISTEN/NOTIFY`, and 509 ms and 994 ms with polling once a second.
+- **Chaos.** 10 runs of 50,000 jobs with 132 kills: every job succeeded, 2,038 ran more than once, and a recorded kill explains each. Jobs were back in the queue 2.00 to 2.06 s after the kill at the median, with a 2 s lease.
+- **Bottlenecks.** PostgreSQL's 4 CPUs fill from 16 workers on; a job costs six statements, and with 1 and 4 workers sessions spend 49 to 61% of their busy time waiting for the client to send the next one; completions wait for row locks held by other workers' claims; the disk limits enqueuing and not draining. Each has its measurement in [benchmarks.md](benchmarks.md#where-the-time-goes).
+- **The check catches bugs.** Five bugs were planted one at a time and each made a run fail.
 
 ## M13 — Stretch
 

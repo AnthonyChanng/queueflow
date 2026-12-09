@@ -1,8 +1,8 @@
 # QueueFlow project specification
 
-Status: M00–M02 and M07–M11 are implemented. The Go policy package, the PostgreSQL schema and migrations, the store's enqueue, claim, complete, fail, heartbeat, release, recovery, cancel, and retry operations, the HTTP API, the worker, the metrics, and the `queueflow` command pass unit and real-PostgreSQL integration tests, including a test that kills a worker process. Benchmarks and chaos tests (M12) are not implemented yet, so no performance number exists. This document describes the intended system, not guarantees already demonstrated. See [ROADMAP.md](ROADMAP.md) for delivery and verification gates and [AGENTS.md](../AGENTS.md) for development conventions.
+Status: M00–M02 and M07–M12 are implemented. The Go policy package, the PostgreSQL schema and migrations, the store's enqueue, claim, complete, fail, heartbeat, release, recovery, cancel, and retry operations, the HTTP API, the worker, the metrics, and the `queueflow` command pass unit and real-PostgreSQL integration tests, including a test that kills a worker process. The benchmark and chaos harness (M12) has measured throughput, latency, and recovery on one laptop; [benchmarks.md](benchmarks.md) records the results and what they do not show. Only the optional M13 remains. This document describes the intended system. A property is demonstrated only where a test or a recorded measurement shows it. See [ROADMAP.md](ROADMAP.md) for delivery and verification gates and [AGENTS.md](../AGENTS.md) for development conventions.
 
-**Design change, 2026-12-08:** QueueFlow is now PostgreSQL-only. The earlier design delivered jobs through Redis Streams, with a transactional outbox and a dispatcher. Workers now claim jobs directly from PostgreSQL with `FOR UPDATE SKIP LOCKED`. One authoritative store removes the dual-write and transport-loss problems the outbox and reconciler existed to solve. The trade-off is that PostgreSQL carries all queue traffic, and that cost must be measured (M12). The lease, attempt, and conditional-finalization rules below are unchanged from the earlier design.
+**Design change, 2026-12-08:** QueueFlow is now PostgreSQL-only. The earlier design delivered jobs through Redis Streams, with a transactional outbox and a dispatcher. Workers now claim jobs directly from PostgreSQL with `FOR UPDATE SKIP LOCKED`. One authoritative store removes the dual-write and transport-loss problems the outbox and reconciler existed to solve. The trade-off is that PostgreSQL carries all queue traffic. M12 measured that cost. With PostgreSQL limited to 4 CPUs, 4 workers used 3.2 of them and 16 used nearly all, and throughput did not rise past 4 workers ([benchmarks.md](benchmarks.md#where-the-time-goes)). The lease, attempt, and conditional-finalization rules below are unchanged from the earlier design.
 
 ## 1. Purpose and scope
 
@@ -35,7 +35,7 @@ Exclusions for the initial release: arbitrary uploaded code, multi-tenancy, publ
 | Expired leases | Claims take only `queued` jobs. A separate recovery statement, which every worker runs (M10), closes an expired attempt as `lease_expired`, then retries or kills the job. Claiming never steals a `running` row. `SKIP LOCKED` lets recoverers run at once, so no leader election is needed. |
 | State transitions | A trigger enforces the allowed job and attempt transitions. CHECK constraints validate one row's values but cannot compare old and new values. |
 | Retry timing | Persisted on the job as `next_run_at`, computed with jittered exponential backoff. No sleeping worker owns a retry, and the chosen time survives restarts. |
-| Waking idle workers | Polling, with `LISTEN/NOTIFY` on enqueue as an optional fast path (M10). Notifications are hints; correctness never depends on receiving one. |
+| Waking idle workers | Polling, with `LISTEN/NOTIFY` on enqueue as an optional fast path (M10). Notifications are hints; correctness never depends on receiving one. M12 measured both sides: an idle worker starts a job in under 1 ms at the median, where polling once a second takes about half a second, and enqueuing under load is about a third as fast, because each notifying commit takes a database-wide lock and each notification wakes every idle worker. |
 | Transactional enqueue | `EnqueueTx` inserts into the caller's transaction. It replaces the outbox's purpose: a job and the business change that caused it commit together. |
 | Lease time | PostgreSQL's clock. Every eligibility and expiry check uses `clock_timestamp()` after the row lock is held, not a worker's clock or a transaction-start timestamp. |
 
@@ -60,6 +60,7 @@ flowchart LR
 | HTTP API (M09) | HTTP validation and submission/status endpoints over the same store operations. It also serves queue depth at `/metrics` (M11). |
 | CLI (M11) | `queueflow enqueue`, `stats`, `inspect`, `retry`, `cancel`, and `migrate`, over the same store operations. It connects to PostgreSQL directly. |
 | `internal/metrics` (M11) | Counters, histograms, and scrape-time gauges, written in the Prometheus text format. It knows nothing about jobs. |
+| `internal/bench` (M12) | The benchmark and the chaos run. It drives real workers against a PostgreSQL of its own, and checks after every run that each job ran the number of times it should have. Nothing else imports it. |
 
 Use the standard library (`net/http`, `context`, `encoding/json`, `log/slog`) and `pgx/v5`, with Goose for migrations. Add a dependency only for a current need and explain it. Planned structure; create directories only when they acquire real code:
 
@@ -72,6 +73,7 @@ internal/api                               HTTP transport (M09)
 internal/cli                               the queueflow command (M11)
 internal/metrics                           metric types and the Prometheus text format (M11)
 internal/logging                           the JSON logger every command uses (M11)
+internal/bench                             benchmark, chaos run, and report (M12)
 migrations                                 ordered SQL schema changes
 tests/integration                          real PostgreSQL and process-failure tests
 docs                                       specifications, results, operating notes
@@ -211,6 +213,8 @@ One statement claims a batch of at most 100 jobs for one queue and records the a
 
 The worker runs a handler only after the claim commits. If the commit outcome is unknown, it must not run the job; the lease expires and lease recovery closes the attempt.
 
+**A claim can briefly lock a row it does not take (M12).** A claim reads the queue as it was when the statement began. If another worker claims a row after that and commits before this claim reaches it, nothing holds the row any more, so `SKIP LOCKED` does not skip it. PostgreSQL locks the row's newest version, checks the conditions again, finds the job `running`, and leaves it out of the result. The lock stays until the claim commits, and the owner's `Complete` waits for it. No job is ever given to two workers; the cost is time, and it grows with the number of claim loops. `TestAClaimThatLosesARowKeepsItLockedUntilItCommits` reproduces it, and [benchmarks.md](benchmarks.md#4-completions-wait-behind-other-workers-claims) measures it.
+
 ### Complete and fail
 
 Both run in one short transaction. It first locks the job row with `SELECT ... FOR UPDATE`, if `status = 'running'` and the lease token matches. The job `UPDATE` that follows also requires `lease_expires_at > clock_timestamp()`. It runs while this transaction holds the lock, so expiry is measured after the lock is granted. That needs a separate statement: PostgreSQL evaluates a locking statement's `WHERE` clause before waiting for the lock, and evaluates it again only if the blocking transaction changed the row. If any check fails, the caller gets `ErrLeaseLost` and nothing changes: another attempt now owns the job, or recovery already closed this one. The job and its current attempt update together, and the transaction checks affected rows.
@@ -228,7 +232,7 @@ Use a fresh bounded context for finalization, not a handler context that may alr
 - **Heartbeat:** while a handler runs, the worker extends `lease_expires_at` every lease/3. Like finalization, the heartbeat locks the row first, then requires its token and an unexpired lease, so an expired lease is never extended. If the heartbeat finds the lease lost, the worker cancels the handler's context.
 - **Local deadline:** if heartbeats cannot get through, the worker cancels the handler one lease after it sent the last successful heartbeat (or the claim). The database set that expiry later, when the statement ran, so the local deadline is never later than the real one.
 - **After a lost lease:** if the handler fails, the worker records nothing, and recovery records the attempt as `lease_expired`. If it succeeds anyway, the worker still calls `Complete`, which commits only if the lease really still holds.
-- **Recovery:** every worker periodically runs one statement that locks running jobs whose lease has expired, with `FOR UPDATE SKIP LOCKED`. It closes each attempt as `lease_expired`, then returns the job to `queued`, due at once, or marks it `dead` if attempts are exhausted. Skipping locked rows means recovery never waits for a job being heartbeated or finalized, and concurrent recoverers take different rows. Completion and recovery compete for the same row lock, so only one outcome commits.
+- **Recovery:** every worker periodically runs one statement that locks running jobs whose lease has expired, with `FOR UPDATE SKIP LOCKED`. It closes each attempt as `lease_expired`, then returns the job to `queued`, due at once, or marks it `dead` if attempts are exhausted. "Due at once" sets `next_run_at` to the time of recovery, so the job goes behind jobs of its priority that were already due (see Ordering in §7). Skipping locked rows means recovery never waits for a job being heartbeated or finalized, and concurrent recoverers take different rows. Completion and recovery compete for the same row lock, so only one outcome commits.
 - **Graceful shutdown:** stop claiming, but let a claim already sent finish. Running handlers then get a drain timeout to finish normally. After it, they are cancelled, and each job a handler gives back is released (`Store.Release`): the attempt is closed as a retryable `worker_shutdown` failure, and the job returns to `queued`, due at once. The attempt counts toward `max_attempts`. A handler that ignores cancellation is reported; its heartbeat stops, so lease expiry recovers its job.
 - **Panics:** recovered at the handler boundary and recorded as a retryable failure with code `panic`. The stack goes to the log, not the database.
 - **Unknown kinds:** a permanent failure with code `unsupported_kind`. It means the API runs a newer catalog than the worker, so deploy workers before the API that accepts a new kind.
@@ -248,7 +252,7 @@ These are targets for the complete local release. Each applies only after the ma
 | Outcome protection | Only the current, unexpired lease can finalize. Late or stale workers cannot overwrite a newer outcome. |
 | Retry bounds | Committed attempts never exceed `max_attempts`, and expired final attempts become `dead`. |
 | Schedule safety | A job is never claimed before its `next_run_at`. It may run later. |
-| Ordering | Best effort by priority, then due time. No FIFO completion or cross-job ordering guarantee. |
+| Ordering | Best effort by priority, then due time. No FIFO completion or cross-job ordering guarantee. A recovered or released job becomes due when it is returned, so it waits behind the backlog of its priority. In the M12 chaos runs that was a median of 41 to 55 s behind a backlog that took about 100 s to drain, and under 2 s with handlers free. A job that kills its worker every time therefore cannot hold the front of the queue. |
 | Availability | Workers scale horizontally. One PostgreSQL instance is still a single dependency; local containers provide no failover. |
 | Clock | Leases are measured on PostgreSQL's wall clock (`clock_timestamp()`). If that clock is stepped forward, leases expire early and running jobs are recovered and run again, which at-least-once allows. If it is stepped back, recovery of a crashed worker's job is delayed by the size of the step. |
 
@@ -298,10 +302,13 @@ Use real PostgreSQL for concurrency and recovery tests; mocks and SQLite cannot 
 | Lease expires on the final attempt | The attempt closes and the job reaches `dead` with no further claim. |
 | Stale worker finishes after takeover | Its update affects nothing; the newer attempt's state survives. |
 | SIGTERM | Draining is bounded; unfinished jobs return to `queued`. |
-| Repeated `kill -9` of worker processes | Every job reaches `succeeded`; every extra run is explained by a kill (M12). |
+| Repeated `kill -9` of worker processes (M12) | Every job reaches `succeeded`; every attempt that did not succeed and every extra run is explained by a recorded kill. Observed in 10 runs of 50,000 jobs with 132 kills, and in 10 runs with 94 kills and handlers to spare. |
+| A run of the benchmark (M12) | The handler's own count shows every job ran exactly once, every job is `succeeded`, and the queue recorded one attempt per job. Five planted bugs each made the check fail. |
 | A flaky job, traced (M11) | The job's ID finds its log lines; their attempt numbers and worker ID match its attempt rows; the counters show its retries and its success. |
 | Metric labels (M11) | The set of series is the same before and after jobs run, including a job of an unknown kind. |
 | Cancel races a claim (M11) | Each job is claimed or cancelled, never both, and each caller is told which. |
 | Concurrent retries of one job (M11) | One copy exists; every caller gets its ID. |
 
 Benchmark only after these gates pass. Report workload, worker and batch configuration, hardware, software versions, how PostgreSQL was hosted, throughput, p50/p95/p99 latency, and failures. Run each configuration three times and report the median and range. No throughput number is valid until it has been measured.
+
+**Measurements (M12).** [benchmarks.md](benchmarks.md) is the record, and the raw results are in [`docs/bench/`](bench/). A number about QueueFlow's speed belongs in a document only if a result file there holds it, together with the commit, the hardware, and the PostgreSQL setup it was measured on. Every benchmark run ends with a correctness check, and a run that fails it is not a result. The check counts handler runs in the handler, because the queue's own rows cannot show a handler that ran twice or not at all.

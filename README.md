@@ -6,7 +6,7 @@ QueueFlow is a Go project for learning how to build a durable, at-least-once bac
 
 ## What works today
 
-**M00–M02 and M07–M11 are complete.** QueueFlow accepts jobs over HTTP, from Go, or from the command line, and runs them on workers. The workers renew their leases while handlers run, and they recover the jobs of workers that crash or stop. Metrics, JSON logs, and the `queueflow` command show what the queue is doing:
+**M00–M02 and M07–M12 are complete.** QueueFlow accepts jobs over HTTP, from Go, or from the command line, and runs them on workers. The workers renew their leases while handlers run, and they recover the jobs of workers that crash or stop. Metrics, JSON logs, and the `queueflow` command show what the queue is doing. A benchmark and a chaos test measure it and check that no job is lost:
 
 | Area | Available now |
 | --- | --- |
@@ -15,12 +15,13 @@ QueueFlow is a Go project for learning how to build a durable, at-least-once bac
 | HTTP API | [`cmd/api`](cmd/api/main.go) handles submission with an `Idempotency-Key` header, job and attempt lookup, and health and readiness checks. It decodes requests strictly and maps errors to stable codes. See [Run the API](#run-the-api). |
 | Command line | [`cmd/queueflow`](cmd/queueflow/main.go) adds, counts, inspects, cancels, and retries jobs, and applies migrations. It uses the same store operations as the API and the workers. See [Use the queueflow command](#use-the-queueflow-command). |
 | Metrics and logs | Workers and the API serve Prometheus metrics at `/metrics`: attempts by outcome, how long jobs waited to start, handler duration, claim batch size, recovered leases, and queue depth by state. No label holds a job ID, a worker ID, or error text, so the number of series does not grow with the number of jobs. Logs are JSON lines with the job ID, attempt, and worker ID. See [Metrics and logs](#metrics-and-logs). |
+| Benchmarks and chaos runs | [`cmd/bench`](cmd/bench/main.go) measures throughput, start latency, and claim latency against a real PostgreSQL, and kills worker processes under load. Every run ends by checking that each job ran the number of times it should have, using a count the handler keeps itself. Measured on a laptop with PostgreSQL limited to 4 CPUs: 3,170 jobs/s at best, a start within 1 ms with `LISTEN/NOTIFY`, and no job lost in 132 kills over 500,000 jobs. See [Benchmarks and chaos runs](#benchmarks-and-chaos-runs). |
 | PostgreSQL | A pinned Compose environment and persistent storage. The job and attempt tables have constraints, queues, priorities, and a claim index. Triggers reject illegal state transitions, even from raw SQL. |
 | Go policies | Job states, attempt limits, queue names, error classes, error-text limits, and [backoff](internal/jobs/backoff.go), with table-driven tests. |
 | Migrations | A command that applies pending schema versions transactionally and serializes concurrent migration runners. |
-| Verification | Local and hosted Go checks, and real PostgreSQL tests. These include 8 concurrent claimers over 10,000 jobs, lease checks, retry limits, rollback, and illegal transitions. A process test kills a real worker with `kill -9` mid-job and checks that another worker finishes the job. Another test follows one flaky job through the logs, its attempt history, and the metrics. |
+| Verification | Local and hosted Go checks, and real PostgreSQL tests. These include 8 concurrent claimers over 10,000 jobs, lease checks, retry limits, rollback, and illegal transitions. A process test kills a real worker with `kill -9` mid-job and checks that another worker finishes the job. Another test follows one flaky job through the logs, its attempt history, and the metrics. The benchmark's own check was tested by planting five bugs, and each made a run fail. |
 
-Not built yet: benchmarks and chaos tests under load (M12), so there are no throughput or latency numbers yet. There is no authentication, so keep the API and the metrics addresses on loopback. The design is PostgreSQL-only, with no Redis or outbox. [docs/results.md](docs/results.md) explains each milestone's design choices and alternatives, with interview questions.
+Every milestone on the [roadmap](docs/ROADMAP.md) is built except the optional M13. The numbers above come from one laptop, and [docs/benchmarks.md](docs/benchmarks.md) says what they do and do not show. There is no authentication, so keep the API and the metrics addresses on loopback. The design is PostgreSQL-only, with no Redis or outbox. [docs/results.md](docs/results.md) explains each milestone's design choices and alternatives, with interview questions.
 
 **Delivery semantics:**
 - **At-least-once.** A job can run more than once if a worker dies or its lease expires mid-job, so handlers must be idempotent.
@@ -49,7 +50,7 @@ go test -race ./...
 go build ./...
 ```
 
-`gofmt -l .` should print nothing. Format any listed Go files and rerun the checks. `go build ./...` compiles all packages, including the four commands: `cmd/migrate`, `cmd/api`, `cmd/worker`, and `cmd/queueflow`.
+`gofmt -l .` should print nothing. Format any listed Go files and rerun the checks. `go build ./...` compiles all packages, including the five commands: `cmd/migrate`, `cmd/api`, `cmd/worker`, `cmd/queueflow`, and `cmd/bench`.
 
 The baseline checks do not require a running database. M02 adds `pgx/v5` for PostgreSQL connections and Goose for migration version tracking and transaction handling; their versions are pinned in `go.mod` and checksums are recorded in `go.sum`. M11's tests read the metrics output with Prometheus's own parser (`prometheus/common`). Only tests import it: no command links any Prometheus code. The module path is `github.com/anthonychanng/queueflow`; the repository need not be published to build locally.
 
@@ -240,6 +241,53 @@ grep <job_id> worker.log
 
 The `attempt` and `worker_id` in a log line match a row of `queueflow inspect`. Payloads and results are never logged.
 
+## Benchmarks and chaos runs
+
+[docs/benchmarks.md](docs/benchmarks.md) has every table, the setup, the commands, and the analysis. The raw results are in [docs/bench/](docs/bench). In short, on a MacBook Air (Apple M2) with PostgreSQL in its own container limited to 4 CPUs and 2 GiB, at commit `9842d1b`:
+
+| Question | Measured |
+| --- | --- |
+| How fast do workers drain a backlog? | 3,170 jobs/s at best (2,988 to 3,215 over three runs), with 4 workers of 10 handlers each and claims of up to 10 jobs. One worker reached 2,294. |
+| Do more workers help? | No. 16 workers were no faster than 4, and 32 were slower (1,185 to 1,710 jobs/s). PostgreSQL's 4 CPUs were full, and completions waited for row locks that other workers' claims held. |
+| How long does a job wait for an idle worker? | With `LISTEN/NOTIFY`, 0.84 ms at the median and 33 ms at p99, at 100 jobs/s. With polling once a second, 509 ms and 994 ms. |
+| What does `NOTIFY` cost? | Enqueuing as fast as possible while 4 workers ran reached 1,336 jobs/s with it and 3,873 without. |
+| Is a job lost when workers are killed? | No. In ten runs of 50,000 jobs, with a worker process killed every 5 to 10 s, 132 kills lost none. 2,038 jobs ran more than once, and a recorded kill explains each. |
+| How soon is a killed worker's job back? | 2.0 to 2.1 s after the kill at the median, with a 2 s lease. With handler slots free it was running again 1.5 to 1.9 s after the kill. Behind a backlog it waits its turn, which took a median of 41 to 55 s in those runs. |
+
+These are one laptop's numbers. Its disk syncs in 74 microseconds, which may not be a durable sync, and the benchmark shares the machine with PostgreSQL.
+
+To run one yourself, start the benchmark's own PostgreSQL. It has fixed CPU and memory limits and a separate volume, so a run never touches the development database:
+
+```sh
+docker compose --profile bench up -d --wait postgres-bench
+set -a; . ./.env; set +a
+go build -o /tmp/bench ./cmd/bench
+/tmp/bench run -prefill -notify=false -jobs 20000 -workers 4 -batch 10
+```
+
+```text
+drain: 20,000 jobs, 4 workers, batch 10, notify off
+  enqueue      8,127 jobs/s for 2.5s
+  throughput   3,215 jobs/s over 6.2s
+  start        p50 4,345 ms, p95 5,985 ms, p99 6,150 ms (insert to first claim)
+  claims       6,851 with jobs (2.9 jobs each), p50 2.95 ms, p99 9.37 ms; 3 empty
+  sessions     in a transaction, waiting for the client 60%, LWLock:WALWrite 18%, running on a CPU 10%, Client:ClientRead 4%
+  check        20,000 succeeded; ran once 20,000, more than once 0, never 0; 20,000 attempts
+```
+
+That output is one of the saved runs. The last line is the check: a run fails, with exit code 1, if any job ran a number of times it should not have.
+
+`bench` reads `QUEUEFLOW_BENCH_DATABASE_URL`, which [.env.example](.env.example) sets for the `postgres-bench` container. If your `.env` is older than that line, copy the last three lines of `.env.example` into it. Each run works in a schema of its own and drops it at the end.
+
+| Command | What it does |
+| --- | --- |
+| `bench run -prefill ...` | Enqueues every job, then starts the workers: how fast a backlog drains. |
+| `bench run -rate 100 ...` | Enqueues while the workers run, at a fixed rate or as fast as possible: how long a job waits to start. |
+| `bench chaos` | Runs 50,000 jobs on 4 worker processes and kills one every 5 to 10 s. It fails unless every job succeeded and a kill explains every repeated run. |
+| `bench report FILE...` | Prints Markdown tables from results saved with `-out FILE`, with the median and range over repeated runs. |
+
+`bench run -h` and `bench chaos -h` list the flags. [`scripts/bench.sh`](scripts/bench.sh) runs every measurement in docs/benchmarks.md.
+
 ## Run PostgreSQL integration tests
 
 After loading `.env` and starting PostgreSQL:
@@ -283,6 +331,11 @@ M11 adds:
 - [observability_test.go](tests/integration/observability_test.go): one flaky job followed through logs, attempt history, and metrics; a fixed set of series; queue depth from the API; and the real worker binary serving `/metrics`;
 - [cli_test.go](tests/integration/cli_test.go): every `queueflow` command against a real schema, and the built binary's output and exit status.
 
+M12's [bench_test.go](tests/integration/bench_test.go) adds:
+- the built `cmd/bench` draining a backlog, measuring what notifications change, and killing worker processes;
+- ten cases for the rule that decides whether a kill explains a repeated run, eight of which the check must refuse;
+- the lock wait that slows many workers down, reproduced step by step.
+
 These tests use real time, with leases as short as 400 ms. Run them on a machine that stays awake: if the computer sleeps during a run, the database container's clock jumps forward when it wakes, leases expire early, and a timing test can fail.
 
 ## Stop or reset local data
@@ -303,6 +356,8 @@ go run ./cmd/migrate
 
 Use this reset only for disposable development data. Integration tests clean up their own schemas and do not require a volume reset.
 
+The benchmark's PostgreSQL has its own container and volume. [docs/benchmarks.md](docs/benchmarks.md#measure-it-again) has the commands that remove only those.
+
 ## Read the code
 
 Read the code in this order:
@@ -312,6 +367,7 @@ Read the code in this order:
 4. [worker.go](internal/worker/worker.go) for the claim loop, heartbeats, recovery, and shutdown.
 5. [metrics.go](internal/metrics/metrics.go) for the metrics format, and [worker/metrics.go](internal/worker/metrics.go) for what the worker counts and why its labels are bounded.
 6. [admin.go](internal/store/admin.go) for cancel and retry, and [cli.go](internal/cli/cli.go) for the command that calls them.
+7. [bench.go](internal/bench/bench.go) for how a benchmark run is measured and checked, and [chaos.go](internal/bench/chaos.go) for the kill loop and the rule that decides whether a repeated run is explained.
 
 The comments explain the locking and ordering decisions. Run the policy tests with names and examples visible:
 
@@ -339,7 +395,8 @@ Errors wrap a named sentinel, so callers can use `errors.Is(err, jobs.ErrInvalid
 - [Project specification](docs/PROJECT_SPEC.md): architecture, lifecycle, and reliability contract.
 - [Roadmap](docs/ROADMAP.md): small milestones with testable exit criteria.
 - [Results log](docs/results.md): evidence for each milestone, its design choices and alternatives, and interview questions.
+- [Benchmarks and chaos runs](docs/benchmarks.md): what was measured, on what, how to measure it again, and where the time goes.
 - [M02 walkthrough](docs/M02_WALKTHROUGH.md): how the database pieces fit together, with interview talking points. The outbox it describes was removed in M07.
 - [Contributor instructions](AGENTS.md): project conventions and testing expectations.
 
-Next is **M12: the benchmark and chaos harness**, which measures throughput and latency and kills workers under load. The PostgreSQL-only plan retired M03–M06; see the [roadmap](docs/ROADMAP.md).
+What is left is **M13**, which is optional: a design note comparing QueueFlow with other queues, a retention job for old rows, and a look at the claim query on a large table. [docs/benchmarks.md](docs/benchmarks.md#what-the-results-suggest-changing) lists what the measurements suggest changing first. The PostgreSQL-only plan retired M03–M06; see the [roadmap](docs/ROADMAP.md).

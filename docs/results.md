@@ -3,7 +3,8 @@
 One entry per milestone. Each entry records what was built, the evidence that it works (commands
 and their output), and a "What changed and why" section: the design choices, the alternatives,
 the failure modes handled, and three interview questions. Numbers here come from commands that
-were actually run. Performance numbers wait for the benchmark harness in M12.
+were actually run. Performance numbers are in the M12 entry, and
+[benchmarks.md](benchmarks.md) has all of them.
 
 The log starts at M07, when the PostgreSQL-only plan began. Evidence for M00–M02 is in the
 [roadmap](ROADMAP.md).
@@ -1003,3 +1004,362 @@ go test -tags=integration -count=1 -v -run 'TestAJobCanBeFollowed|TestCancelAndC
 ```
 
 The last command prints the series count and the claimed and cancelled split for that run.
+
+---
+
+## M12: Benchmark and chaos harness (2026-12-09)
+
+### Result
+
+- `cmd/bench` measures the queue against a real PostgreSQL and kills worker processes under
+  load. [benchmarks.md](benchmarks.md) has every table and the analysis, and the raw results are
+  in [`docs/bench/`](bench/): 139 runs and 2,718,480 jobs.
+- Every run ended with a check that each job ran the number of times it should have, counted by
+  the handler and not by the queue. All 139 passed.
+- **Throughput.** The best setup drained a backlog at 3,170 jobs/s (2,988 to 3,215 over three
+  runs): 4 workers with 10 handlers each, and claims of up to 10 jobs. One worker reached 1,477
+  jobs/s taking one job per claim and 2,294 taking up to ten.
+- **More workers did not help.** 16 workers were no faster than 4, and 32 were slower, at 1,185
+  to 1,710 jobs/s by setup.
+- **Start latency.** At 100 jobs/s a job waited 0.84 ms at the median and 33 ms at p99 for an
+  idle worker with `LISTEN/NOTIFY`. With polling once a second it waited 509 ms and 994 ms.
+- **NOTIFY costs enqueue throughput.** Enqueuing as fast as possible while 4 workers ran reached
+  1,336 jobs/s with notifications and 3,873 without.
+- **Chaos.** Ten runs of 50,000 jobs, with a worker process killed every 5 to 10 s: 132 kills, no
+  job lost, and 2,038 jobs that ran more than once, each explained by a recorded kill. A killed
+  worker's jobs were back in the queue 2.00 to 2.06 s after the kill at the median, with a 2 s
+  lease.
+- **The measurements showed five things about the queue that no test had.**
+  - Completing a job takes five round trips, and the session waits for the client between them.
+    That wait is 49 to 61% of the busy-session samples with 1 and 4 workers.
+  - A claim can lock a row it does not take, and the owner's `Complete` then waits for it. About
+    95% of the lock waits sampled with 16 and 32 workers were this.
+  - A claim takes about 3 jobs, not 10, when handlers return at once.
+  - Each notification wakes every idle worker. With 16 workers, 20,000 jobs caused about 223,000
+    claims that found nothing.
+  - A recovered job goes to the back of the queue. Behind a backlog it ran again a median of 41
+    to 55 s after the kill.
+- No queue behavior changed in this milestone. The one change outside the benchmark is a hook
+  the worker calls after each claim.
+- These are one laptop's numbers. [benchmarks.md](benchmarks.md#what-these-runs-do-not-show)
+  lists what they do not show.
+
+### Setup
+
+- The same laptop as M07: MacBook Air (Mac14,2), Apple M2, 8 cores, 8 GB of memory, macOS 27.0,
+  Go 1.27.4, Docker Engine 29.8.0. Docker's Linux VM has 8 CPUs and 3.8 GiB of memory.
+- PostgreSQL 18.7 ran in a container of its own, `postgres-bench`, limited to 4 CPUs and 2 GiB,
+  with `max_connections=500` and `max_wal_size=256MB`. The benchmark process ran on the host.
+- The 139 runs were measured on 2026-12-09 between 00:11 and 01:03 UTC, at commit `9842d1b`.
+  The binary was built once from that commit's clean tree, and every result records the
+  revision and that the tree was unmodified.
+- The final checks ran on 2026-12-09 at 01:30 UTC, on the tree this milestone's second commit
+  records. `pmset -g log` shows no sleep during the measurements or the checks.
+
+### Evidence
+
+- Every baseline command passed: `gofmt -l .`, `go vet ./...`, `go vet -tags=integration ./...`,
+  `go build ./...`, `go test ./...`, and `go test -race ./...`. `go mod tidy` changed nothing: the
+  benchmark adds no dependency.
+- `go test -race -v ./...` reports 240 passing unit tests and subtests (207 at M11). The new ones
+  cover the statistics, the check, the run's wait for completion, the report, and the command
+  line.
+- The integration suite has 81 top-level tests, 6 of them new, and passed with and without
+  `-race` (44 s and 50 s):
+  - `TestBenchDrainRunsEveryJobOnce` runs the built `cmd/bench` and reads its result file.
+  - `TestBenchFlowMeasuresWhatNotifyChanges` runs it with and without notifications, with polls
+    two seconds apart, and checks that the measured start latency tells the two apart.
+  - `TestBenchChaosLosesNoJob` runs the chaos command, which kills real worker processes.
+  - `TestChaosCheckAcceptsOnlyRerunsThatAKillExplains` has 10 cases. Two are accepted: a job cut
+    short by a kill and run again, and a worker killed after its claim and before its handler
+    started. Eight must be refused, among them a lease that expired with no kill, a kill of a
+    different worker, a job that succeeded without its handler running, and a handler run the
+    queue has no attempt for.
+  - `TestAClaimThatLosesARowKeepsItLockedUntilItCommits` reproduces the lock wait below.
+  - `TestWorkerReportsEveryClaim` covers the worker's new hook.
+  - After each bench command, the tests check that its schema is gone and its sessions and
+    worker processes have ended.
+- **The saved results.** Each line of a file is one run, with its settings, its measurements,
+  its check, and the environment it ran on.
+
+  | File | Runs | Jobs | What it measures |
+  | --- | ---: | ---: | --- |
+  | [`matrix.jsonl`](bench/matrix.jsonl) | 48 | 960,000 | Draining a backlog: workers 1, 4, 16, 32 × batch 1, 10 × notify off, on |
+  | [`latency.jsonl`](bench/latency.jsonl) | 12 | 78,000 | Start latency at 100 and 1,000 jobs/s, notify off and on |
+  | [`flow.jsonl`](bench/flow.jsonl) | 12 | 240,000 | Enqueuing as fast as possible while 4 or 16 workers run |
+  | [`commit.jsonl`](bench/commit.jsonl) | 12 | 240,000 | `synchronous_commit` on and off |
+  | [`work.jsonl`](bench/work.jsonl) | 6 | 120,000 | A handler that takes 20 ms |
+  | [`chaos.jsonl`](bench/chaos.jsonl) | 10 | 500,000 | Killing worker processes under a backlog |
+  | [`spare.jsonl`](bench/spare.jsonl) | 10 | 480 | Killing worker processes with handlers to spare |
+  | [`shape.jsonl`](bench/shape.jsonl) | 9 | 180,000 | The same 160 handlers in 4, 8, or 16 workers |
+  | [`interleave.jsonl`](bench/interleave.jsonl) | 20 | 400,000 | Notify off and on by turns, 16 and 32 workers |
+
+- **The roadmap's matrix and chaos run, as specified.** The matrix is 16 setups with three runs
+  each. The chaos run is 50,000 jobs sleeping 50 to 200 ms on 4 worker processes, a `SIGKILL`
+  every 5 to 10 s, and 10 repetitions with seeds 1 to 10. The other files answer questions those
+  two raised.
+- **Where the limit is.** Each claim below has its measurement in
+  [benchmarks.md](benchmarks.md#where-the-time-goes).
+  - PostgreSQL used 0.85 of its 4 CPUs with one worker, 3.18 with four workers and batch 10, and
+    3.7 to 3.9 with 16 and 32, where the kernel was holding it back at the limit.
+  - The CPU one job costs PostgreSQL rose from 0.58 ms with one worker to 2.3 to 3.3 ms with 32.
+  - Sampling `pg_blocking_pids` found 244 of 255 lock waits with 16 workers, and 792 of 837 with
+    32, to be a completion waiting for a row lock that another worker's claim held
+    ([output](bench/lock-waits.txt)).
+  - With `synchronous_commit` off, draining gained 7 to 10% and enqueuing ran 2.1 to 2.6 times
+    as fast. So the disk limits enqueuing here and does not limit draining.
+- **Kills, counted.** Over the ten chaos runs, 132 kills cut 2,085 attempts short. No attempt
+  failed for any other reason, and no job ran more often than its cut-short attempts allow. With
+  handlers to spare, 94 kills cut 340 attempts short over ten runs of 48 jobs, all 480 jobs
+  succeeded, and a job was running again 1.49 to 1.93 s after the kill at the median.
+- **The check catches real bugs.** Five bugs were planted one at a time, and the benchmark was
+  run on each. All five runs failed, and the unchanged code passed the same commands
+  ([output](bench/injected-bugs.txt)).
+
+  | Planted bug | What the run reported |
+  | --- | --- |
+  | The worker runs every handler twice | `2000 jobs ran more than once, and no worker was killed` |
+  | The worker skips one handler in 16 and still completes the job | `143 jobs never ran` |
+  | `Complete` reports success without writing it, one time in 16 | `131 jobs did not end as succeeded`, and 2,262 attempts for 2,000 jobs |
+  | Lease recovery does nothing | `the chaos run did not finish in time: 0 jobs queued and 7 running` |
+  | The worker never sends a heartbeat | `64 jobs were lost`, `640 attempts did not succeed and no kill explains them` |
+
+  In the first two, the queue's own rows looked perfect: 2,000 jobs succeeded with 2,000
+  attempts. Only the handler's count showed the bug.
+
+- **Planting a bug found a fault in the benchmark.** With the second bug, the run did not fail.
+  It hung. The benchmark waited for every handler to report back, and a job that was completed
+  without running never would, so the run waited out its 10-minute timeout. Two fixes followed,
+  both in the commit after `9842d1b`:
+  - A run now also ends when PostgreSQL has nothing queued or running, and the check then
+    reports the missing runs.
+  - A run that fails its check ends the command at once. Before, `-runs 3` tried it again.
+
+  Neither changes a run in which handlers keep finishing and the check passes, which is every
+  measured run.
+- **One row of the matrix is low, and is reported as measured.** "16 workers, batch 10, notify
+  off" reads 1,776 jobs/s. The same setup measured 3,118 and 2,991 in two later tables. The
+  matrix ran a setup's three notify-off runs and then its three notify-on runs, so anything
+  else the laptop did in between looks like an effect of notify. A second experiment ran off and
+  on by turns, five times each, and found no difference in a drain.
+- **A short lease misbehaved once.** One control run with a 400 ms lease had 14 leases expire on
+  live workers as four processes started. Every job still succeeded, and the same command passed
+  when run again. The cause was not established ([output](bench/short-lease.txt)). The same test
+  with a 1 s lease passed 5 times out of 5.
+
+### What changed and why
+
+**Problem.** After M11 the tests showed that the queue is correct, and nothing showed how fast it
+is. Three questions had no answer:
+- How many jobs a second can it run, and what stops it going faster?
+- How long does a job wait before it starts?
+- When workers are killed again and again under load, is any job lost or repeated without
+  cause, and how soon does a killed worker's job run again?
+
+A number without the setup behind it cannot be checked, so the answers also had to be
+reproducible: the command, the commit, the hardware, and the PostgreSQL setup.
+
+**What was added.**
+- [`internal/bench/bench.go`](../internal/bench/bench.go): one benchmark run, with its settings,
+  its measurements, and its check.
+- [`internal/bench/chaos.go`](../internal/bench/chaos.go): the chaos run, its worker process, and
+  the rule for which repeated runs a kill explains.
+- [`internal/bench/watch.go`](../internal/bench/watch.go) and
+  [`server.go`](../internal/bench/server.go): what PostgreSQL's sessions wait for, the CPU its
+  container used, the WAL it wrote, and clock steps.
+- [`internal/bench/scratch.go`](../internal/bench/scratch.go): a schema per run, and the
+  environment each result records.
+- [`internal/bench/report.go`](../internal/bench/report.go) and
+  [`stats.go`](../internal/bench/stats.go): percentiles, the median and range over runs, and the
+  Markdown tables.
+- [`internal/bench/cli.go`](../internal/bench/cli.go) and [`cmd/bench`](../cmd/bench/main.go):
+  the commands `run`, `chaos`, and `report`.
+- [`scripts/bench.sh`](../scripts/bench.sh): the command behind every table.
+- A `postgres-bench` service in [`compose.yaml`](../compose.yaml), and
+  `QUEUEFLOW_BENCH_DATABASE_URL` in `.env.example`.
+- `OnClaim` in the worker's [`Config`](../internal/worker/config.go): a function the worker calls
+  after each claim PostgreSQL answered, with how long it took and how many jobs it returned.
+
+**Decisions and alternatives.**
+
+- **The benchmark runs the real worker.** `bench run` starts real `internal/worker` workers in
+  its process, each with its own claim loop, listener, and connection pool. `bench chaos`
+  starts real processes and kills them with `SIGKILL`. Only the handler's work is simulated.
+  - The alternative was a loop written for the benchmark that calls `Claim` and `Complete`
+    directly. It would measure the store and miss how the worker behaves. Two findings come
+    from the worker alone: a claim takes about 3 jobs and not 10, and one notification wakes
+    every idle worker.
+  - The worker needed one hook, `OnClaim`, so the benchmark can time claims without a metrics
+    scrape. When it is not set, the cost is one comparison per claim.
+
+- **The handler is the witness, not the queue.** The attempt rows are written by the code under
+  test. A queue that ran a handler twice and recorded one attempt would pass any check built on
+  those rows.
+  - In `bench run` the handler adds one to a counter for its job, in memory.
+  - In `bench chaos` the workers are killed, so memory will not do. The handler writes a row to
+    a table of its own, `bench_executions`, on connections of its own, before it starts to
+    sleep.
+    The controller writes each kill to `bench_kills`, with PostgreSQL's time before the signal
+    and after the process is gone.
+  - A file per worker was the alternative. A killed process can lose what it had not yet
+    synced, and files have no shared clock to order a run against a kill.
+  - What it does not cover: both witnesses live in the same PostgreSQL as the queue.
+
+- **"A kill explains it" is a rule, not a count.** An attempt is explained only if the queue
+  closed it as `lease_expired`, a kill of its worker is recorded and confirmed, the attempt
+  began before that kill was confirmed, and it was closed after that kill began. Each worker
+  process has its own ID, so a kill names exactly the attempts it could have cut short.
+  - A job may then run once, plus once for each of its attempts a kill cut short, and every
+    handler run must match an attempt on the same worker.
+  - A looser rule, such as "no more repeated runs than kills times handlers", would pass a
+    queue that ran some other job twice. Eight cases in
+    `TestChaosCheckAcceptsOnlyRerunsThatAKillExplains` are runs the rule must refuse.
+
+- **Throughput and latency come from PostgreSQL's timestamps.** Throughput is the jobs divided
+  by the time between the first `started_at` and the last `finished_at` in the attempt rows.
+  Start latency is an attempt's `started_at` minus its job's `created_at`.
+  - Timing in the benchmark process would compare the host's clock with the database's. M11
+    found that the database container's clock is stepped after the laptop sleeps.
+  - Each run still watches both wall clocks against a steady clock. A run in which either moved
+    by more than 500 ms is marked not usable, left out of the tables, and repeated. None of the
+    139 was.
+  - Claim latency is the exception. It is timed in the worker, around the call, because it is
+    what the worker waits for: the statement, the network, and the commit.
+
+- **Every result records what it ran on, and the tables are generated.** A result is one line
+  of JSON with the commit, whether the tree was modified, the Go version, PostgreSQL's version
+  and settings, and its container's CPU and memory limits, all read from the running system.
+  `bench report` prints the tables in benchmarks.md from those files.
+  - The alternative is copying numbers from a terminal into a document. A number then has no
+    record of what produced it, and a copying mistake cannot be found later.
+  - The binary was built before any result file existed, because Go marks a build as modified
+    when the tree has untracked files.
+
+- **The benchmark has its own PostgreSQL and its own setting.** The `postgres-bench` container
+  has fixed limits, so "4 CPUs" means the same thing on another machine with at least that
+  many. `bench` reads only `QUEUEFLOW_BENCH_DATABASE_URL` and never falls back to
+  `DATABASE_URL`, so a run cannot land on the development database by accident. Each run works
+  in a new schema and drops it.
+  - `max_connections` is 500 because 32 workers with 13 connections each need 416.
+  - `max_wal_size` is 256 MB because the laptop had about 4 GB of free disk. That makes
+    checkpoints more frequent, which can only lower the numbers.
+
+- **The server is measured too, so the analysis does not guess.** A throughput curve says that
+  16 workers are no faster than 4. It does not say why.
+  - CPU comes from the container's own accounting (`cpu.stat` in its cgroup, read through
+    `pg_read_file`), together with how long the kernel held the container back at its limit.
+  - What sessions wait for comes from sampling `pg_stat_activity` every 25 ms.
+  - WAL volume comes from `pg_current_wal_lsn()` before and after.
+  - Those three turned "more workers are slower" into three separate findings: the CPUs are
+    full, a job costs more CPU as workers are added, and completions wait for row locks. A
+    fourth sample, of `pg_blocking_pids`, named the statement that held those locks.
+
+- **A surprising number is measured again, not explained away.** The matrix showed notify
+  helping a drain, where no worker ever hears a notification. The order of the runs could have
+  caused that, so a second experiment took the order away. It found no effect. The low row
+  stays in the table as measured, with a note. Running the matrix again until it looked clean
+  would be choosing the data.
+
+- **A failed check stops everything.** A run that fails its check is a bug in the queue or in
+  the benchmark. Trying it again, as the first version did, hides a fault that shows only some
+  of the time.
+
+- **The flags are spelled the Go way.** The roadmap wrote `--jobs`. Go's `flag` package prints
+  one dash and accepts two, so `-jobs` and `--jobs` both work, and no flag library was added.
+
+**Failure modes handled**
+
+| Situation | What happens | Shown by |
+| --- | --- | --- |
+| A handler ran twice and the queue recorded one attempt | The run fails: jobs ran more than once and no worker was killed | Planted bug 1, `TestCheckWithoutKills` |
+| A job was completed and its handler never ran | The run ends when the queue is empty, and the check reports the jobs that never ran | Planted bug 2, `TestWaitUntilDoneEndsWhenTheQueueIsEmptyAndHandlersAreMissing` |
+| A worker is killed after its claim and before its handler starts | Accepted: the attempt was cut short and no handler run is expected for it | `TestChaosCheckAcceptsOnlyRerunsThatAKillExplains` |
+| A lease expires on a worker that was not killed | The run fails: an attempt did not succeed and no kill explains it | The same test, and planted bug 5 |
+| Another worker was killed at that moment | It explains nothing: a kill accounts only for its own worker's attempts | The same test |
+| A kill was started and never confirmed | It explains nothing | The same test |
+| A job is still queued or running at the end | The chaos run reports it as lost | The same test, and planted bug 4 |
+| The laptop sleeps during a run | The run is marked not usable, left out of the tables, and repeated | `TestResultIsUsableOnlyWithoutProblemsOrClockSteps`, `TestUsableInCountsRunsOfTheSameSetup` |
+| A run fails its check while more runs were asked for | The command stops with exit status 1 | `TestRepeat` |
+| A worker stops with an error during a run | The run ends at once and reports the error | `TestWaitUntilDoneReportsAWorkerThatStopped` |
+| A command ends, whether its run passed or failed | Its schema is dropped, and its sessions and worker processes are gone | The integration tests check this after every command |
+| `QUEUEFLOW_BENCH_DATABASE_URL` is not set, or a flag is wrong | Exit status 2 before any connection is made | `TestMainRefusesBadCommandLinesBeforeUsingTheDatabase` |
+| A report is asked to combine runs from different commits or setups | It says so above the tables | `TestReportSaysWhenRunsWereMeasuredOnDifferentThings` |
+| A measurement script is stopped partway | Started again, it skips the setups whose runs are already saved | `TestContinueDoesNothingWhenTheRunsAreAlreadyThere` |
+
+**Limits.**
+- One laptop, with the benchmark and PostgreSQL sharing its cores and other programs running.
+  Runs of one setup with 16 and 32 workers differ by up to 56%.
+- The disk synced in 74 microseconds, and this page does not show that such a sync reaches the
+  SSD. A slower sync would make every commit slower.
+- Runs are short, and every run starts with an empty table. Nothing here describes a queue
+  that has held finished rows for weeks.
+- One queue, small payloads, one priority.
+- The chaos runs kill workers only. They do not kill PostgreSQL, cut the network, or fill the
+  disk.
+- The CPU columns need PostgreSQL in a Linux container with cgroup v2 and a role allowed to call
+  `pg_read_file`. Elsewhere they are left empty, and the run still works.
+- Session states are samples taken every 25 ms, not a trace.
+- Three costs that earlier entries left for M12 were not measured on their own: the transition
+  triggers, the recovery query every worker runs, and `Stats` on a large table. The first two
+  are inside every number here. The third is not, because every run starts with an empty table.
+- The five changes the results point to are listed in
+  [benchmarks.md](benchmarks.md#what-the-results-suggest-changing). None is made, and none is
+  measured.
+- Hosted CI runs the six new integration tests but no measurement. It has not run this commit
+  yet. It runs on the next push.
+
+**Interview questions you should be able to answer**
+
+1. *Your benchmark reports 3,170 jobs a second. How do you know the queue ran every job, and
+   ran it once?*
+   - The handler counts its own runs. The queue's attempt rows are written by the code being
+     measured, so they cannot be the only evidence.
+   - After every run a check fails the run unless each job's handler ran exactly once, every job
+     is `succeeded`, and the queue recorded one attempt per job. All 139 runs passed.
+   - The check was itself tested by planting five bugs. In two of them the queue's own rows
+     looked perfect, and only the handler's count showed the fault.
+   - In the chaos runs a job may run again, but only where a recorded kill cut an attempt
+     short. 2,038 jobs ran more than once over 132 kills, and each is accounted for.
+2. *You went from 4 workers to 32 and throughput fell. Why?*
+   - PostgreSQL's CPUs were full. It had 4, used 3.2 with 4 workers and 3.9 with 32, and the
+     kernel was holding it back at the limit.
+   - Each job also cost more CPU: 0.58 ms with one worker and 2.3 to 3.3 ms with 32.
+   - Completions waited for row locks. A claim reads the queue as it was when it began. If
+     another worker takes a row and commits before the claim reaches it, `SKIP LOCKED` does not
+     skip the row, because nothing holds it. PostgreSQL locks it, checks again, drops it from
+     the result, and keeps the lock until the claim commits. The owner's `Complete` waits for
+     that.
+   - The evidence is samples of what sessions waited for, and of which statement held the lock:
+     95% of the sampled waits were a completion behind a claim. The same 160 handlers in 4
+     workers drained as fast as in 16 and waited less.
+3. *What does `LISTEN/NOTIFY` buy you, what does it cost, and when would you turn it off?*
+   - It buys start latency. An idle worker starts a job 0.84 ms after the insert at the median,
+     where polling once a second takes about 500 ms.
+   - It costs enqueue throughput. With 4 workers running, enqueue fell from 3,873 to 1,336
+     jobs/s.
+   - Two causes were measured. Every commit that notifies takes one lock shared by the whole
+     database, and 38 to 41% of the busy-session samples were waits for it. And each
+     notification wakes every idle worker: with 16 workers, 11 claims found nothing for each
+     job.
+   - A queue that is mostly idle should keep it. A queue that takes thousands of enqueues a
+     second has no idle workers to wake, so it loses nothing by polling.
+
+### Reproduce
+
+```sh
+set -a; . ./.env; set +a
+export QUEUEFLOW_TEST_DATABASE_URL="$DATABASE_URL"
+gofmt -l . && go vet ./... && go vet -tags=integration ./... && go build ./...
+go test -race -count=1 ./...
+go test -race -tags=integration -count=1 -timeout=4m ./tests/integration/...
+
+docker compose --profile bench up -d --wait postgres-bench
+git status --short                       # should print nothing: each result records the commit
+scripts/bench.sh /tmp/bench-results      # every measurement; about 49 minutes here
+go run ./cmd/bench report /tmp/bench-results/matrix.jsonl
+```
+
+`scripts/bench.sh /tmp/bench-results chaos` runs one part. The parts are `matrix`, `latency`,
+`flow`, `commit`, `work`, `chaos`, `spare`, `shape`, and `interleave`.
+[benchmarks.md](benchmarks.md#measure-it-again) says how to remove the benchmark database
+afterwards.

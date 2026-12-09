@@ -151,7 +151,7 @@ func repeat(wanted, have int, out string, env Env, one func(made int) (Result, e
 		defer f.Close()
 		sink = f
 	}
-	usable, failed := have, 0
+	usable := have
 	for try := 1; usable < wanted && try <= 2*(wanted-have); try++ {
 		res, err := one(try - 1)
 		if err != nil {
@@ -169,14 +169,14 @@ func repeat(wanted, have int, out string, env Env, one func(made int) (Result, e
 		}
 		switch {
 		case !res.OK():
-			failed++
+			// Not something to try again: the run found a job that ran the wrong
+			// number of times.
+			return errors.New("the run failed its correctness check")
 		case res.Valid():
 			usable++
 		}
 	}
 	switch {
-	case failed > 0:
-		return fmt.Errorf("%d runs failed their correctness check", failed)
 	case usable < wanted:
 		return fmt.Errorf("only %d of %d runs were usable: a clock was stepped during the others, which happens when the machine sleeps", usable, wanted)
 	}

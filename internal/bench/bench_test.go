@@ -1,9 +1,11 @@
 package bench
 
 import (
+	"context"
 	"errors"
 	"math/rand/v2"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -209,5 +211,97 @@ func TestTailKeepsTheLastBytes(t *testing.T) {
 	got := out.String()
 	if len(got) > 8<<10 || !strings.HasSuffix(got, "the last line") || !strings.HasPrefix(got, "a") {
 		t.Errorf("tail holds %d bytes ending %q", len(got), got[max(0, len(got)-20):])
+	}
+}
+
+// queueState is a stand-in for the database's count of unfinished jobs.
+type queueState struct {
+	queued, running atomic.Int64
+	asked           atomic.Int64
+}
+
+func (q *queueState) unfinished(context.Context) (int, int, error) {
+	q.asked.Add(1)
+	return int(q.queued.Load()), int(q.running.Load()), nil
+}
+
+func TestWaitUntilDoneLeavesTheDatabaseAloneWhileHandlersFinish(t *testing.T) {
+	var q queueState
+	q.running.Store(3)
+	var returned atomic.Int64
+	done := make(chan error, 1)
+	go func() {
+		done <- waitUntilDone(t.Context(), q.unfinished, &returned, 3, make(chan error), time.Hour)
+	}()
+	for range 3 {
+		time.Sleep(60 * time.Millisecond) // several ticks of the wait
+		if n := q.asked.Load(); n != 0 {
+			t.Fatalf("the database was asked %d times while handlers were still finishing", n)
+		}
+		returned.Add(1)
+	}
+	// Every handler has returned, but the queue is still recording the last one.
+	time.Sleep(60 * time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("returned %v while a job was still running", err)
+	default:
+	}
+	q.running.Store(0)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not return after the last job finished")
+	}
+	if q.asked.Load() == 0 {
+		t.Error("returned without asking the database")
+	}
+}
+
+// A queue that marked a job done without running it leaves the handler count
+// short for good. The wait must end so that the check can say so.
+func TestWaitUntilDoneEndsWhenTheQueueIsEmptyAndHandlersAreMissing(t *testing.T) {
+	var q queueState
+	var returned atomic.Int64
+	returned.Store(9) // of 10
+	started := time.Now()
+	err := waitUntilDone(t.Context(), q.unfinished, &returned, 10, make(chan error), 100*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if waited := time.Since(started); waited < 100*time.Millisecond || waited > 3*time.Second {
+		t.Errorf("returned after %s, want soon after the 100 ms the count may stand still", waited)
+	}
+}
+
+func TestWaitUntilDoneGivesUpAtTheDeadline(t *testing.T) {
+	var q queueState
+	q.queued.Store(4)
+	q.running.Store(2)
+	var returned atomic.Int64
+	returned.Store(4)
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	err := waitUntilDone(ctx, q.unfinished, &returned, 10, make(chan error), 50*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "4 of 10 handler runs returned, 4 jobs queued and 2 running") {
+		t.Errorf("error = %v", err)
+	}
+	// It kept asking while the count stood still, but not on every tick.
+	if n := q.asked.Load(); n < 2 || n > 10 {
+		t.Errorf("the database was asked %d times in 300 ms with a 50 ms stall", n)
+	}
+}
+
+func TestWaitUntilDoneReportsAWorkerThatStopped(t *testing.T) {
+	var q queueState
+	var returned atomic.Int64
+	workerErrs := make(chan error, 1)
+	workerErrs <- errors.New("handlers ignored cancellation")
+	err := waitUntilDone(t.Context(), q.unfinished, &returned, 10, workerErrs, time.Hour)
+	if err == nil || !strings.Contains(err.Error(), "a worker stopped during the run: handlers ignored cancellation") {
+		t.Errorf("error = %v", err)
 	}
 }

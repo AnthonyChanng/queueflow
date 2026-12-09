@@ -158,3 +158,57 @@ func TestContinueDoesNothingWhenTheRunsAreAlreadyThere(t *testing.T) {
 		}
 	}
 }
+
+// repeat is what -runs does: it keeps going until it has the usable runs asked
+// for, writes down every run, and stops at once when a run fails its check.
+func TestRepeat(t *testing.T) {
+	stepped := drainRun(4, 2000)
+	stepped.ClockSteps = []string{"the host's clock moved by 3s"}
+	failed := drainRun(4, 2000)
+	failed.Problems = []string{"1 jobs never ran"}
+	good := drainRun(4, 2000)
+
+	for _, tc := range []struct {
+		name      string
+		wanted    int
+		have      int
+		results   []Result // what successive runs return; the last repeats
+		wantCalls int
+		wantErr   string
+	}{
+		{"every run usable", 3, 0, []Result{good}, 3, ""},
+		{"some already in the file", 3, 2, []Result{good}, 1, ""},
+		{"a run that saw a clock step is repeated", 2, 0, []Result{stepped, good}, 3, ""},
+		{"gives up after twice the runs asked for", 2, 0, []Result{stepped}, 4, "only 0 of 2 runs were usable"},
+		{"a failed check is not tried again", 3, 0, []Result{good, failed, good}, 2, "failed its correctness check"},
+	} {
+		file := filepath.Join(t.TempDir(), "out.jsonl")
+		var stdout bytes.Buffer
+		calls := 0
+		err := repeat(tc.wanted, tc.have, file, Env{Stdout: &stdout, Stderr: &bytes.Buffer{}}, func(made int) (Result, error) {
+			if made != calls {
+				t.Errorf("%s: run %d was told %d runs had been made", tc.name, calls, made)
+			}
+			r := tc.results[min(calls, len(tc.results)-1)]
+			calls++
+			return r, nil
+		})
+		if calls != tc.wantCalls {
+			t.Errorf("%s: %d runs were made, want %d", tc.name, calls, tc.wantCalls)
+		}
+		if (tc.wantErr == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.wantErr)) {
+			t.Errorf("%s: error = %v, want %q", tc.name, err, tc.wantErr)
+		}
+		// Every run is on record, usable or not.
+		data, _ := os.ReadFile(file)
+		if lines := strings.Count(string(data), "\n"); lines != calls {
+			t.Errorf("%s: the file holds %d results after %d runs", tc.name, lines, calls)
+		}
+		if printed := strings.Count(stdout.String(), "drain: 20,000 jobs"); printed != calls {
+			t.Errorf("%s: %d results were printed after %d runs", tc.name, printed, calls)
+		}
+	}
+	if err := repeat(0, 0, "", Env{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}, nil); err == nil {
+		t.Error("zero runs were accepted")
+	}
+}

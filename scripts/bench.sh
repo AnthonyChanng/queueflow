@@ -3,8 +3,10 @@
 #
 #   scripts/bench.sh OUT_DIR [PART...]
 #
-# PART is any of: matrix, latency, flow, commit, work, chaos. With none, every
-# part runs, in that order. Each part appends its results to OUT_DIR/PART.jsonl.
+# PART is any of: matrix, latency, flow, commit, work, chaos, spare, shape,
+# interleave.
+# With none, every part runs, in that order. Each part appends its results to
+# OUT_DIR/PART.jsonl.
 # A setup that already has its runs there is skipped, so a session that was
 # interrupted can be started again with the same arguments.
 #
@@ -15,14 +17,14 @@
 set -eu
 
 if [ $# -lt 1 ]; then
-    echo "usage: scripts/bench.sh OUT_DIR [matrix|latency|flow|commit|work|chaos]..." >&2
+    echo "usage: scripts/bench.sh OUT_DIR [matrix|latency|flow|commit|work|chaos|spare|shape|interleave]..." >&2
     exit 2
 fi
 : "${QUEUEFLOW_BENCH_DATABASE_URL:?point it at the PostgreSQL to measure}"
 
 out=$1
 shift
-[ $# -gt 0 ] || set -- matrix latency flow commit work chaos
+[ $# -gt 0 ] || set -- matrix latency flow commit work chaos spare shape interleave
 mkdir -p "$out"
 
 bench=${BENCH_BIN:-}
@@ -39,6 +41,7 @@ handlers=10
 runs=3
 
 # drain FILE WORKERS BATCH NOTIFY [FLAG...]: workers empty a backlog of 20,000 jobs.
+# A later -concurrency or -runs among the flags replaces the one given here.
 drain() {
     file=$1 workers=$2 batch=$3 notify=$4
     shift 4
@@ -99,6 +102,31 @@ for part in "$@"; do
     chaos)
         # 50,000 jobs, 4 worker processes, one killed every 5 to 10 s, ten times.
         "$bench" chaos -runs 10 -seed 1 -continue -out "$out/chaos.jsonl"
+        ;;
+    spare)
+        # Kills with handler slots to spare: 48 jobs of 2 to 4 s for 64 handlers, so
+        # a recovered job does not wait behind a backlog before it runs again.
+        "$bench" chaos -jobs 48 -min-ms 2000 -max-ms 4000 -kill-min 1s -kill-max 2s \
+            -label "spare capacity" -runs 10 -seed 101 -continue -out "$out/spare.jsonl"
+        ;;
+    shape)
+        # The same 160 handlers as few workers with many handlers each, or many
+        # workers with few: 4 x 40, 8 x 20, and 16 x 10. Only the number of claim
+        # loops and connection pools differs.
+        for split in 4x40 8x20 16x10; do
+            drain shape "${split%x*}" 10 false -concurrency "${split#*x}"
+        done
+        ;;
+    interleave)
+        # Notify off and on by turns, five runs each, for the two setups where the
+        # matrix ran all of one before all of the other and they came out apart.
+        for n in 1 2 3 4 5; do
+            for workers in 16 32; do
+                for notify in false true; do
+                    drain interleave "$workers" 10 "$notify" -runs "$n"
+                done
+            done
+        done
         ;;
     *)
         echo "scripts/bench.sh: unknown part \"$part\"" >&2

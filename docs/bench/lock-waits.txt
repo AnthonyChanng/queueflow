@@ -1,0 +1,38 @@
+Which statements waited for a lock, and what held it.
+
+Sampled with pg_blocking_pids every 0.2 s (25 samples) during one drain each of
+30,000 jobs, batch 10, 10 handlers per worker, notify off, at commit 9842d1b,
+on 2026-12-09. Each line is: count, waiting statement <- holding statement
+(holder's state). The sampling slows the run, so these runs are not throughput
+results.
+
+16 workers (255 waits sampled):
+ 244 complete: lock the job row <- claim (active)
+   7 begin <- claim (active)
+   3 commit <- claim (active)
+   1 claim <- claim (active)
+
+32 workers (837 waits sampled):
+ 792 complete: lock the job row <- claim (active)
+  13 commit <- claim (active)
+  12 claim <- claim (active)
+   9 begin <- claim (active)
+   2 complete: close the attempt <- claim (active)
+   2 claim <- complete: update the job (active)
+   2 claim <- complete: close the attempt (idle in transaction)
+   1 claim <- complete: update the job (idle in transaction)
+   1 claim <- complete: lock the job row (idle in transaction)
+   1 claim <- complete: lock the job row (active)
+   1 claim <- commit (active)
+   1 claim <- begin (idle in transaction)
+
+Which lock the benchmark's sessions waited for while jobs were enqueued as fast
+as possible with notify on and 16 workers running (20 samples of pg_locks rows
+that were not granted). Each line is: count, lock type | mode | catalog | object
+| waiting statement.
+
+117 waits sampled:
+ 112 object | AccessExclusiveLock | pg_database | 0 | enqueue with pg_notify
+   2 transactionid | ShareLock |  |  | commit
+   2 transactionid | ShareLock |  |  |  SELECT attempts, max_attempts
+   1 transactionid | ShareLock |  |  | claim

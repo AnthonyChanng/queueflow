@@ -1,0 +1,15 @@
+A control run that failed: four new worker processes, a 400 ms lease, handlers
+of 600 to 900 ms, and no kills, on 2026-12-09 with the unchanged code. In the
+first run 14 leases expired on live workers. Every job still succeeded. The
+command at that time ran a failed run a second time, and the second run passed.
+The cause was not established.
+
+## control: unchanged code, handlers longer than the lease
+$ bench chaos -jobs 100 -workers 4 -concurrency 16 -min-ms 600 -max-ms 900 -kill-min 10m -kill-max 10m -lease 400ms -poll 100ms -reap 250ms -seed 5 -timeout 2m
+exit 1
+  check        100 succeeded; ran once 86, more than once 14, never 0; 114 attempts
+  FAILED       14 attempts did not succeed and no kill explains them
+  FAILED       14 jobs ran more often than kills explain
+  check        100 succeeded; ran once 100, more than once 0, never 0; 100 attempts
+  bench chaos: 1 runs failed their correctness check
+
